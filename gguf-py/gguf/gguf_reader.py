@@ -364,6 +364,14 @@ class GGUFReader:
             np_dims = tuple(reversed(dims.tolist()))
             block_size, type_size = GGML_QUANT_SIZES[ggml_type]
             n_bytes = n_elems * type_size // block_size
+            if ggml_type == GGMLQuantizationType.MXFP6_E2M3:
+                # A single 32-byte header precedes 16-row x K64 tiles. Each expert
+                # plane is padded independently, so a logical row is not a byte slice.
+                if not np_dims or np_dims[-1] % block_size:
+                    raise ValueError(f'Tensor {tensor_name} has invalid MXFP6_E2M3 row width')
+                if n_elems:
+                    rows = np_dims[-2] if len(np_dims) > 1 else 1
+                    n_bytes = 32 + (n_bytes // rows) * ((rows + 15) // 16 * 16)
             data_offs = start_offs + int(offset_tensor[0])
             if data_offs + n_bytes > self.data.nbytes:
                 raise ValueError(f'Tensor {tensor_name} data exceeds file size {self.data.nbytes}')
@@ -392,7 +400,7 @@ class GGUFReader:
             else:
                 item_count = n_bytes
                 item_type = np.uint8
-                np_dims = quant_shape_to_byte_shape(np_dims, ggml_type)
+                np_dims = (n_bytes,) if ggml_type == GGMLQuantizationType.MXFP6_E2M3 else quant_shape_to_byte_shape(np_dims, ggml_type)
             tensors.append(ReaderTensor(
                 name = tensor_name,
                 tensor_type = ggml_type,

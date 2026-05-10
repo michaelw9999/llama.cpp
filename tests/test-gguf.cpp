@@ -122,6 +122,14 @@ static bool expect_context_not_null(const enum handcrafted_file_type hft) {
 
 typedef std::pair<enum ggml_type, std::array<int64_t, GGML_MAX_DIMS>> tensor_config_t;
 
+// Handcrafted files use the wire layout, independently of ggml_nbytes().
+static size_t handcrafted_tensor_bytes(ggml_type type, const std::array<int64_t, GGML_MAX_DIMS> & shape, int64_t ne) {
+    if (type == GGML_TYPE_MXFP6_E2M3 && ne != 0) {
+        return 32 + 832*(shape[0]/64)*((shape[1] + 15)/16)*shape[2]*shape[3];
+    }
+    return ggml_row_size(type, ne);
+}
+
 static std::vector<tensor_config_t> get_tensor_configs(std::mt19937 & rng) {
     std::vector<tensor_config_t> tensor_configs;
     tensor_configs.reserve(100);
@@ -484,7 +492,7 @@ static FILE * get_handcrafted_file(const unsigned int seed, const enum handcraft
             ne = 0;
         }
 
-        offset += GGML_PAD(ggml_row_size(type, ne), (uint64_t) alignment);
+        offset += GGML_PAD(handcrafted_tensor_bytes(type, shape, ne), (uint64_t) alignment);
     }
 
     while (ftell(file) % alignment != 0) {
@@ -721,7 +729,7 @@ static bool handcrafted_check_tensors(const gguf_context * gguf_ctx, const unsig
         for (size_t j = 1; j < GGML_MAX_DIMS; ++j) {
             ne *= shape[j];
         }
-        expected_offset += GGML_PAD(ggml_row_size(type, ne), alignment);
+        expected_offset += GGML_PAD(handcrafted_tensor_bytes(type, shape, ne), alignment);
     }
 
     return ok;
@@ -746,7 +754,7 @@ static bool handcrafted_check_tensor_data(const gguf_context * gguf_ctx, const u
         for (size_t j = 1; j < GGML_MAX_DIMS; ++j) {
             ne *= shape[j];
         }
-        const size_t size = ggml_row_size(type, ne);
+        const size_t size = handcrafted_tensor_bytes(type, shape, ne);
 
         const std::string name = "my_tensor_" + std::to_string(i);
         const size_t offset = gguf_get_tensor_offset(gguf_ctx, gguf_find_tensor(gguf_ctx, name.c_str()));

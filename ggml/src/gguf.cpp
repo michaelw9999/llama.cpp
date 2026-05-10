@@ -752,9 +752,17 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             // calculate byte offsets given the tensor shape and type
             info.t.nb[0] = type_size;
             info.t.nb[1] = info.t.nb[0]*(info.t.ne[0]/blck_size);
-            for (int j = 2; j < GGML_MAX_DIMS; ++j) {
-                info.t.nb[j] = info.t.nb[j - 1]*info.t.ne[j - 1];
+            const int64_t interleave = ggml_get_type_traits(info.t.type)->blck_size_interleave;
+            const uint64_t rows = interleave > 1 ? GGML_PAD(uint64_t(info.t.ne[1]), interleave) : info.t.ne[1];
+            // The logical element count above does not include tile padding or the MXFP6 header.
+            if (info.t.type == GGML_TYPE_MXFP6_E2M3 && info.t.nb[1] && info.t.ne[2] && info.t.ne[3] &&
+                    rows > (SIZE_MAX - 32)/info.t.nb[1]/info.t.ne[2]/info.t.ne[3]) {
+                GGML_LOG_ERROR("%s: padded MXFP6 tensor '%s' is too large\n", __func__, info.t.name);
+                ok = false;
+                break;
             }
+            info.t.nb[2] = info.t.nb[1]*rows;
+            info.t.nb[3] = info.t.nb[2]*info.t.ne[2];
         }
         if (!ok) {
             break;
@@ -1431,9 +1439,10 @@ void gguf_set_tensor_type(struct gguf_context * ctx, const char * name, enum ggm
 
     tensor->nb[0] = type_size;
     tensor->nb[1] = tensor->nb[0]*(tensor->ne[0]/blck_size);
-    for (int i = 2; i < GGML_MAX_DIMS; i++) {
-        tensor->nb[i] = tensor->nb[i - 1]*tensor->ne[i - 1];
-    }
+    const int64_t interleave = ggml_get_type_traits(tensor->type)->blck_size_interleave;
+    const int64_t rows = interleave > 1 ? GGML_PAD(tensor->ne[1], interleave) : tensor->ne[1];
+    tensor->nb[2] = tensor->nb[1]*rows;
+    tensor->nb[3] = tensor->nb[2]*tensor->ne[2];
 
     // update offsets
     const int64_t n_tensors = gguf_get_n_tensors(ctx);
