@@ -81,6 +81,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cfloat>
 #include <initializer_list>
 #include <limits>
@@ -3697,6 +3698,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     return false;
                 }
                 const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;
+                // The tiled MXFP6 kernels require native Blackwell MMA and the full tensor header.
+                if (a->type == GGML_TYPE_MXFP6_E2M3 && (!blackwell_mma_available(cc_dev) || a->view_src || !ggml_is_contiguous(a) ||
+                        (ggml_get_src_scale(op, 1) && !ggml_is_contiguous(ggml_get_src_scale(op, 1))))) {
+                    return false;
+                }
                 // the BF16 result paths are not tested on NVIDIA GPUs below compute capability 8.0
                 if (op->type == GGML_TYPE_BF16 && GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_AMPERE) {
                     return false;
@@ -3741,6 +3747,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_MXFP4:
                     case GGML_TYPE_MXFP8_E4M3:
+                    case GGML_TYPE_MXFP6_E2M3:
                     case GGML_TYPE_NVFP4:
                     case GGML_TYPE_F8_E4M3:
                     case GGML_TYPE_Q2_K:
@@ -3796,6 +3803,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ1_M:
                     case GGML_TYPE_IQ4_XS:
                         return true;
+                    case GGML_TYPE_MXFP6_E2M3:
+                        return op->src[0]->view_src == nullptr;
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:
                     case GGML_TYPE_TQ1_0:
@@ -4310,6 +4319,7 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
         }
         if (has_fp4) {
             features.push_back({ "BLACKWELL_NATIVE_FP4", "1"});
+            features.push_back({ "BLACKWELL_NATIVE_MXFP6", "1"});
         }
     }
 

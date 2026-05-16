@@ -86,7 +86,7 @@ static __global__ void mm_ids_helper(
         const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
         const int si1, const int sis1, const bool write_inverse, const int ne_store, const bool tiles_by_col,
         ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst,
-        const int64_t stride_col_dst) {
+        const int64_t stride_col_dst, int32_t * __restrict__ ids_expert) {
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
@@ -240,6 +240,14 @@ static __global__ void mm_ids_helper(
         }
     }
 
+    // The MXFP6 activation scale is indexed by expert, not by the source token.
+    // Skipped slots are still quantized but never consumed, so give them a valid index.
+    if (ids_expert) {
+        for (int i = threadIdx.x; i < n_dumped; i += warp_size) {
+            ids_expert[nex_prev + i] = max(expert, 0);
+        }
+    }
+
     if (tiles_by_col) {
         // Every tile_width-th column of an expert starts a tile, counted from its first column. The other columns and the skipped slots get empty tiles.
         for (int i = threadIdx.x; i < n_dumped; i += warp_size) {
@@ -283,7 +291,7 @@ static void launch_mm_ids_helper(
         const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse,
         ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
-        cudaStream_t stream) {
+        cudaStream_t stream, int32_t * __restrict__ ids_expert) {
     GGML_ASSERT(n_tokens          < (1 << 22) && "too few bits in mm_ids_helper_store");
     GGML_ASSERT(n_expert_used_var < (1 << 10) && "too few bits in mm_ids_helper_store");
 
@@ -305,7 +313,7 @@ static void launch_mm_ids_helper(
     const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used_var, tile_width);
     mm_ids_helper<n_expert_used_template, type_dst><<<num_blocks, block_size, nbytes_shared, stream>>>
         (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store, tiles_by_col,
-         dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
+         dst, n_experts, nrows, stride_channel_dst, stride_col_dst, ids_expert);
 }
 
 template <ggml_type type_dst>
@@ -315,52 +323,52 @@ static void launch_mm_ids_helper_switch_n_expert_used(
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse,
         ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
-        cudaStream_t stream) {
+        cudaStream_t stream, int32_t * __restrict__ ids_expert) {
     switch (n_expert_used) {
         case  1:
             launch_mm_ids_helper< 1, type_dst>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, ids_expert);
             break;
         case  2:
             launch_mm_ids_helper< 2, type_dst>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, ids_expert);
             break;
         case  4:
             launch_mm_ids_helper< 4, type_dst>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, ids_expert);
             break;
         case  6:
             launch_mm_ids_helper< 6, type_dst>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, ids_expert);
             break;
         case  8:
             launch_mm_ids_helper< 8, type_dst>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, ids_expert);
             break;
         case 10:
             launch_mm_ids_helper<10, type_dst>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, ids_expert);
             break;
         case 16:
             launch_mm_ids_helper<16, type_dst>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, ids_expert);
             break;
         case 32:
             launch_mm_ids_helper<32, type_dst>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, ids_expert);
             break;
         default:
             launch_mm_ids_helper< 0, type_dst>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, ids_expert);
             break;
     }
 }
@@ -371,17 +379,17 @@ void ggml_cuda_launch_mm_ids_helper(
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse,
         void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst,
-        cudaStream_t stream) {
+        cudaStream_t stream, int32_t * __restrict__ ids_expert) {
     switch (type_dst) {
         case GGML_TYPE_F32:
             launch_mm_ids_helper_switch_n_expert_used<GGML_TYPE_F32>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                (float *) dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                (float *) dst, nrows, stride_channel_dst, stride_col_dst, stream, ids_expert);
             break;
         case GGML_TYPE_BF16:
             launch_mm_ids_helper_switch_n_expert_used<GGML_TYPE_BF16>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                (nv_bfloat16 *) dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                (nv_bfloat16 *) dst, nrows, stride_channel_dst, stride_col_dst, stream, ids_expert);
             break;
         default:
             GGML_ABORT("fatal error");

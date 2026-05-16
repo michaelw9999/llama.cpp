@@ -144,7 +144,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
 // -------------------------------------------------------------------------------------------------------------------------------------
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
-static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_tiles() {
+static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_tiles_fixed() {
     static_assert(!has_fusion || ggml_cuda_mmq_fusion_supported(type), "no fused loader for this type");
     switch (type) {
         case GGML_TYPE_Q1_0:    return ggml_cuda_mmq_load_tiles_q1_0<type, J, fallback>;
@@ -183,6 +183,16 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_ti
             }
         default:
             return nullptr;
+    }
+}
+
+// MXFP8 needs the number of valid 32-value blocks in the final K tile.
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
+static constexpr __device__ auto ggml_cuda_mmq_get_load_tiles() {
+    if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
+        return ggml_cuda_mmq_load_tiles_mxfp8<type, J, fallback, has_fusion>;
+    } else {
+        return ggml_cuda_mmq_get_load_tiles_fixed<type, J, fallback, prec_src1, has_fusion>();
     }
 }
 
@@ -244,68 +254,75 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
     constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
     constexpr int              I          = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
-    constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1, has_fusion>();
-    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
-
-    extern __shared__ int data_mul_mat_q[];
-    constexpr int nterms = type == GGML_TYPE_MXFP8_E4M3 ? 2 : 1;
-    int * tile_y = data_mul_mat_q + J;
-    int * tile_x = tile_y + GGML_PAD(nterms*J*MMQ_TILE_Y_K, nwarps*warp_size);
-
-#if defined(BLACKWELL_MMA_AVAILABLE)
-    // FP4 tile stores 8 blocks. src1 above Q4 uses the generic
-    // Q8_1 tile layout instead of the packed FP4 tile.
-    constexpr int ne_block = ((type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4) && prec_src1 == GGML_PREC_Q4) ?
-        QK_FP4_MMQ : QK8_1_MMQ;
-#else
-    constexpr int ne_block = QK8_1_MMQ;
-#endif  // defined(BLACKWELL_MMA_AVAILABLE)
-
-    constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);
-    constexpr int blocks_per_iter = ITER_K / qk;
-
     float sum[J*I / (nwarps*warp_size)] = {0.0f};
 
-    constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
-
-    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+    if constexpr (type == GGML_TYPE_MXFP6_E2M3) {
 #ifdef BLACKWELL_MMA_AVAILABLE
-        if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
-            ggml_cuda_mmq_load_tiles_mxfp8<type, J, fallback, has_fusion>(
-                x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x, min(blocks_per_iter, kb0_stop - kb0));
-        } else
-#endif // BLACKWELL_MMA_AVAILABLE
-        {
-            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
-        }
+        static_assert(!has_fusion, "MXFP6 consumes prepacked 16-row tiles, not interleaved up and gate rows");
+        ggml_cuda_mmq_accumulate_mxfp6_e2m3<J, fallback>(x, offset_x, y, stride_row_x, ncols_y, tile_x_i_max,
+                                                      kb0_start, kb0_stop, y_scale, sum);
+#else
+        NO_DEVICE_CODE;
+        return;
+#endif
+    } else {
+        constexpr auto load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1, has_fusion>();
+        constexpr auto vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
+
+        extern __shared__ int data_mul_mat_q[];
+        constexpr int nterms = type == GGML_TYPE_MXFP8_E4M3 ? 2 : 1;
+        int * tile_y = data_mul_mat_q + J;
+        int * tile_x = tile_y + GGML_PAD(nterms*J*MMQ_TILE_Y_K, nwarps*warp_size);
+
+#if defined(BLACKWELL_MMA_AVAILABLE)
+        // FP4 tile stores 8 blocks. src1 above Q4 uses the generic
+        // Q8_1 tile layout instead of the packed FP4 tile.
+        constexpr int ne_block = ((type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4) && prec_src1 == GGML_PREC_Q4) ?
+            QK_FP4_MMQ : QK8_1_MMQ;
+#else
+        constexpr int ne_block = QK8_1_MMQ;
+#endif  // defined(BLACKWELL_MMA_AVAILABLE)
+
+        constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);
+        constexpr int blocks_per_iter = ITER_K / qk;
+
+        constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+
+        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+            if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
+                load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x, min(blocks_per_iter, kb0_stop - kb0));
+            } else {
+                load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+            }
 #pragma unroll
-        for (int half = 0; half < 2; ++half) {
+            for (int half = 0; half < 2; ++half) {
 #pragma unroll
-            for (int term = 0; term < nterms; ++term) {
-                const int * by0 = y + ncols_y * (((kb0 * qk / ne_block) + half) * nterms + term) * sz;
-                if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
-                    constexpr int n4 = J * MMQ_TILE_Y_K / 4;
-                    int4 * tile_y4 = (int4 *) (tile_y + term * J * MMQ_TILE_Y_K);
-                    const int4 * by4 = (const int4 *) by0;
+                for (int term = 0; term < nterms; ++term) {
+                    const int * by0 = y + ncols_y * (((kb0 * qk / ne_block) + half) * nterms + term) * sz;
+                    if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
+                        constexpr int n4 = J * MMQ_TILE_Y_K / 4;
+                        int4 * tile_y4 = (int4 *) (tile_y + term * J * MMQ_TILE_Y_K);
+                        const int4 * by4 = (const int4 *) by0;
 #pragma unroll
-                    for (int l0 = 0; l0 < n4; l0 += nwarps * warp_size) {
-                        const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-                        if (l < n4) {
-                            tile_y4[l] = by4[l];
+                        for (int l0 = 0; l0 < n4; l0 += nwarps * warp_size) {
+                            const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                            if (l < n4) {
+                                tile_y4[l] = by4[l];
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                            const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                            tile_y[l] = by0[l];
                         }
                     }
-                } else {
-#pragma unroll
-                    for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                        const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                        tile_y[l] = by0[l];
-                    }
                 }
+                __syncthreads();
+                vec_dot(tile_x, tile_y, sum, half * MMQ_TILE_NE_K);
+                __syncthreads();
             }
-            __syncthreads();
-            vec_dot(tile_x, tile_y, sum, half * MMQ_TILE_NE_K);
-            __syncthreads();
         }
     }
 
@@ -372,7 +389,7 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntj, const uint3 ntizw, const ggml_type type_dst) {
+        const uint3 ntj, const uint3 ntizw, const ggml_type type_dst, const bool y_scale_per_expert) {
 
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool fusion_available = true;
@@ -405,6 +422,8 @@ static __global__ void mul_mat_q(
     constexpr int qk        = ggml_cuda_type_traits<type>::qk;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
 
+    constexpr int x_rows_per_block = type == GGML_TYPE_MXFP6_E2M3 ? MXFP6_TILE_ROWS : 1;
+    constexpr int y_block_ints = (type == GGML_TYPE_MXFP6_E2M3 ? sizeof(block_mxfp6_e2m3_mmq) : sizeof(block_q8_1_mmq)) / sizeof(int);
     const uint32_t nti = (nrows_x + I - 1) / I; // Number of tiles in I direction
 
     // Initialize the ids for writing back data with just the index.
@@ -475,15 +494,17 @@ static __global__ void mul_mat_q(
             __syncthreads();
         }
 
-        offset_y       += col_low * (sizeof(block_q8_1_mmq)/sizeof(int));
+        offset_y       += col_low * y_block_ints;
         offset_y_scale += col_low;
         offset_dst     += it*I_dst;
 
-        const float * y_scale_tile = type == GGML_TYPE_NVFP4 && y_scale ? y_scale + offset_y_scale : nullptr;
+        const float * y_scale_tile = type == GGML_TYPE_MXFP6_E2M3 ? y_scale + (y_scale_per_expert ? zt : 0) :
+                                         type == GGML_TYPE_NVFP4 && y_scale ? y_scale + offset_y_scale : nullptr;
 
         const int tile_x_i_max = nrows_x - it*I_dst - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I_dst*stride_row_x;
+        const int channel_x = fastdiv(zt, channel_ratio);
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + channel_x*stride_channel_x + (it*I_dst / x_rows_per_block)*stride_row_x;
 
         // With ids the NVFP4 weight scales are per expert.
         const float * x_scale_tile    = x_scale    && ids_dst ? x_scale    + zt : x_scale;
@@ -555,15 +576,17 @@ static __global__ void mul_mat_q(
             __syncthreads();
         }
 
-        offset_y       += col_low * (sizeof(block_q8_1_mmq) / sizeof(int));
+        offset_y       += col_low * y_block_ints;
         offset_y_scale += col_low;
         offset_dst     += it*I;
 
-        const float * y_scale_tile = type == GGML_TYPE_NVFP4 && y_scale ? y_scale + offset_y_scale : nullptr;
+        const float * y_scale_tile = type == GGML_TYPE_MXFP6_E2M3 ? y_scale + (y_scale_per_expert ? zt : 0) :
+                                         type == GGML_TYPE_NVFP4 && y_scale ? y_scale + offset_y_scale : nullptr;
 
         const int tile_x_i_max = nrows_x - it*I - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const int channel_x = fastdiv(zt, channel_ratio);
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + channel_x*stride_channel_x + (it*I / x_rows_per_block)*stride_row_x;
 
         const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 
@@ -623,15 +646,17 @@ static __global__ void mul_mat_q(
         __syncthreads();
     }
 
-    offset_y       += col_low * (sizeof(block_q8_1_mmq) / sizeof(int));
+    offset_y       += col_low * y_block_ints;
     offset_y_scale += col_low;
     offset_dst     += it*I;
 
-    const float * y_scale_tile = type == GGML_TYPE_NVFP4 && y_scale ? y_scale + offset_y_scale : nullptr;
+    const float * y_scale_tile = type == GGML_TYPE_MXFP6_E2M3 ? y_scale + (y_scale_per_expert ? zt : 0) :
+                                         type == GGML_TYPE_NVFP4 && y_scale ? y_scale + offset_y_scale : nullptr;
 
     const int tile_x_i_max = nrows_x - it*I - 1;
 
-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+    const int channel_x = fastdiv(zt, channel_ratio);
+    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + channel_x*stride_channel_x + (it*I / x_rows_per_block)*stride_row_x;
 
     const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 
@@ -850,7 +875,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0), args.type_dst);
+             ntj_fd, make_uint3(0, 0, 0), args.type_dst, args.y_scale_per_expert);
         return;
     }
 
@@ -882,7 +907,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0), args.type_dst);
+             ntj_fd, make_uint3(0, 0, 0), args.type_dst, args.y_scale_per_expert);
         return;
     }
 #endif // GGML_USE_HIP
@@ -939,7 +964,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntj_fd, ntizw_fd, args.type_dst);
+         ntj_fd, ntizw_fd, args.type_dst, args.y_scale_per_expert);
 
     if (!fixup_needed) {
         return;
