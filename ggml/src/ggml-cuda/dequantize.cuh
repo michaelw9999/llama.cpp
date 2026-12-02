@@ -450,3 +450,17 @@ static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const i
         y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] >>  4]*0.5f);
     }
 }
+
+static __device__ __forceinline__ void dequantize_mxfp8(
+        const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_mxfp8 * x = (const block_mxfp8 *) vx;
+    const int frag = iqs / QK_MXFP8_SUB;
+    const uint8_t e = x[ib].e[frag];
+    const float d = ggml_cuda_e8m0_to_fp32(e == 0 ? 1 : e);
+    const float x0 = ggml_cuda_f8_e4m3_to_fp32(x[ib].qs[frag][iqs % QK_MXFP8_SUB + 0]);
+    const float x1 = ggml_cuda_f8_e4m3_to_fp32(x[ib].qs[frag][iqs % QK_MXFP8_SUB + 1]);
+
+    // keep e == 0 normal under --ftz=true by evaluating (x * 0.5f) * 2^-126
+    v.x = e == 0 ? __fmul_rn(__fmul_rn(x0, 0.5f), d) : x0 * d;
+    v.y = e == 0 ? __fmul_rn(__fmul_rn(x1, 0.5f), d) : x1 * d;
+}

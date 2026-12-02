@@ -57,9 +57,15 @@ struct block_fp4_mmq {
     int8_t   qs[QK_FP4_MMQ / 2];
 };
 
+struct block_mxfp8_mmq {
+    uint32_t d4[4];
+    uint8_t  qs[4 * QK8_1];
+};
+
 static_assert(sizeof(block_q8_1_mmq) == QK8_1_MMQ + 4*sizeof(half2), "Unexpected block_q8_1_mmq size");
 static_assert(sizeof(block_q8_1_mmq) == 4*sizeof(block_q8_1),      "Unexpected block_q8_1_mmq size");
 static_assert(sizeof(block_fp4_mmq)  == sizeof(block_q8_1_mmq),    "Unexpected block_fp4_mmq size");
+static_assert(sizeof(block_mxfp8_mmq) == sizeof(block_q8_1_mmq),   "Unexpected block_mxfp8_mmq size");
 
 static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
     switch (type_x) {
@@ -438,7 +444,7 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
 // Weight types with a fused gate/up/GLU path (see ggml_cuda_mmq_get_util_funcs).
 static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS ||
-        type == GGML_TYPE_NVFP4;
+        type == GGML_TYPE_MXFP8 || type == GGML_TYPE_NVFP4;
 }
 
 // Fused gate/up/GLU: the weight tile alternates chunks of this many up and gate rows, so rows r and r + 8 of an MMA tile (same thread) pair up.
@@ -754,6 +760,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                     ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
             }
             break;
+        case GGML_TYPE_MXFP8:
+            return ggml_cuda_mmq_util_funcs(
+                -1,
+                ggml_cuda_mmq_load_tiles_mxfp8<type, J, fallback, has_fusion>,
+                ggml_cuda_mmq_vec_dot_mxfp8_mma<type, J, fallback>,
+                ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, has_fusion>);
         case GGML_TYPE_NVFP4:
             if (prec_src1 == GGML_PREC_Q4) {
                 return ggml_cuda_mmq_util_funcs(
@@ -1132,7 +1144,8 @@ static __global__ void mul_mat_q(
 
         const int tile_x_i_max = nrows_x - it*I_dst - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I_dst*stride_row_x;
+        constexpr int rows_per_x_stride = type == GGML_TYPE_MXFP8 ? MXFP8_MMA_TILE_ROWS : 1;
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*(I_dst / rows_per_x_stride)*stride_row_x;
 
         // With ids the NVFP4 weight scales are per expert.
         const float * x_scale_tile    = x_scale    && ids_dst ? x_scale    + zt : x_scale;
@@ -1220,7 +1233,8 @@ static __global__ void mul_mat_q(
 
         const int tile_x_i_max = nrows_x - it*I - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        constexpr int rows_per_x_stride = type == GGML_TYPE_MXFP8 ? MXFP8_MMA_TILE_ROWS : 1;
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*(I / rows_per_x_stride)*stride_row_x;
 
         const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 
@@ -1296,7 +1310,8 @@ static __global__ void mul_mat_q(
 
     const int tile_x_i_max = nrows_x - it*I - 1;
 
-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+    constexpr int rows_per_x_stride = type == GGML_TYPE_MXFP8 ? MXFP8_MMA_TILE_ROWS : 1;
+    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*(I / rows_per_x_stride)*stride_row_x;
 
     const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 
@@ -1715,6 +1730,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_IQ4_NL);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ4_XS);
 // -----------------------------------------
 extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
+extern DECL_MMQ_CASE(GGML_TYPE_MXFP8);
 extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);

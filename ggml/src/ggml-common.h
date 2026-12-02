@@ -109,6 +109,9 @@ typedef sycl::half2 ggml_half2;
 #define QI_MXFP4 (QK_MXFP4 / (4 * QR_MXFP4))
 #define QR_MXFP4 2
 
+#define QI_MXFP8 (QK_MXFP8 / (4 * QR_MXFP8))
+#define QR_MXFP8 1
+
 #define QI_NVFP4 (QK_NVFP4 / (4 * QR_NVFP4))
 #define QR_NVFP4 2
 
@@ -217,6 +220,15 @@ typedef struct {
     uint8_t qs[QK_MXFP4/2];
 } block_mxfp4;
 static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4/2, "wrong mxfp4 block size/padding");
+
+// OCP MXFP8: 8 sub-blocks of 32 E4M3 values followed by 8 E8M0 scales (8.25 bpw)
+#define QK_MXFP8 256
+#define QK_MXFP8_SUB 32
+typedef struct {
+    uint8_t qs[QK_MXFP8 / QK_MXFP8_SUB][QK_MXFP8_SUB];
+    uint8_t e[QK_MXFP8 / QK_MXFP8_SUB];
+} block_mxfp8;
+static_assert(sizeof(block_mxfp8) == sizeof(uint8_t)*(QK_MXFP8/QK_MXFP8_SUB) + QK_MXFP8, "wrong mxfp8 block size/padding");
 
 #define QK_NVFP4 64
 #define QK_NVFP4_SUB 16  // sub-block size for per-group scales
