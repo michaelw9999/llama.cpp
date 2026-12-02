@@ -157,11 +157,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                    src0->view_src;
 
-    const int device = ggml_cuda_get_device();
-    const int cc = ggml_cuda_info().devices[device].cc;
-    if (ggml_cuda_tensor_is_mxfp8_tiled(src0, device)) {
-        return false;
-    }
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32;
 
@@ -169,8 +165,13 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc < GGML_CUDA_CC_VOLTA) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    //we only support fusion for ncols_dst = 1 (and 2 for canonical MXFP8 W8A32)
+#if !defined(GGML_USE_HIP)
+    const bool mxfp8_2col = src0->type == GGML_TYPE_MXFP8 && dst->ne[1] == 2 && src0->ne[0] % QK_MXFP8 == 0;
+#else
+    const bool mxfp8_2col = false;
+#endif
+    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1 && !mxfp8_2col) {
         return false;
     }
 
@@ -184,24 +185,6 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     }
 
     return use_mul_mat_vec_q;
-}
-
-static bool ggml_cuda_should_fuse_mxfp8_mma_1col(const ggml_tensor * up, const ggml_tensor * gate) {
-    if (up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT) {
-        return false;
-    }
-
-    const ggml_tensor * src0      = up->src[0];
-    const ggml_tensor * gate_src0 = gate->src[0];
-    const ggml_tensor * src1      = up->src[1];
-    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || up->type != GGML_TYPE_F32 ||
-            up->ne[1] != 1 || src0->ne[0] % QK_MXFP8 != 0) {
-        return false;
-    }
-
-    const int device = ggml_cuda_get_device();
-    return ggml_cuda_should_use_mxfp8_mma_1col(src0, device, src1->ne[1]) &&
-           ggml_cuda_should_use_mxfp8_mma_1col(gate_src0, device, src1->ne[1]);
 }
 
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
@@ -289,12 +272,7 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
     // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
     const int cc = ggml_cuda_info().devices[device].cc;
     if (x_up->type == GGML_TYPE_MXFP8) {
-        const ggml_tensor * x_gate = gate->src[0];
-        const auto mxfp8_tiled = [device](const ggml_tensor * t) {
-            return t->buffer != nullptr ? ggml_cuda_tensor_is_mxfp8_tiled(t, device)
-                                        : ggml_cuda_mxfp8_tensor_uses_tiled_layout(t, device);
-        };
-        return mxfp8_tiled(x_up) && mxfp8_tiled(x_gate);
+        return blackwell_mma_available(cc);
     }
     return turing_mma_available(cc);
 }
@@ -1996,10 +1974,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
-            ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1]) &&
-            !ggml_cuda_tensor_is_mxfp8_tiled(cgraph->nodes[i + 2]->src[0]->src[0], cuda_ctx->device) &&
-            !ggml_cuda_tensor_is_mxfp8_tiled(cgraph->nodes[i + 5]->src[1]->src[0], cuda_ctx->device) &&
-            !ggml_cuda_tensor_is_mxfp8_tiled(cgraph->nodes[i + 5]->src[0]->src[0], cuda_ctx->device)) {
+            ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
         const int outputs[] = { i + 2, i + 5 };
         if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2)) {
             ggml_tensor * routed = cgraph->nodes[i + 2];
@@ -2301,12 +2276,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            const bool use_mxfp8_mma_1col =
-                ggml_cuda_should_fuse_mul_mat(up_n, gate_n, glu, up_bias_n, gate_bias_n) &&
-                ggml_cuda_should_fuse_mxfp8_mma_1col(up_n, gate_n) &&
-                !ggml_get_src_scale(up_n, 0) && !ggml_get_src_scale(gate_n, 0);
-            if ((ggml_cuda_should_fuse_mul_mat_vec_q(up_n) &&
-                    !ggml_cuda_tensor_is_mxfp8_tiled(gate_n->src[0], cuda_ctx->device)) || use_mxfp8_mma_1col) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
                 fusion_data.x_bias     = up_bias_tensor;
@@ -2351,12 +2321,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            const bool use_mxfp8_mma_1col =
-                ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
-                ggml_cuda_should_fuse_mxfp8_mma_1col(up, gate) &&
-                !ggml_get_src_scale(up, 0) && !ggml_get_src_scale(gate, 0);
-            if ((ggml_cuda_should_fuse_mul_mat_vec_q(up) &&
-                    !ggml_cuda_tensor_is_mxfp8_tiled(gate->src[0], cuda_ctx->device)) || use_mxfp8_mma_1col) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);

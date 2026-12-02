@@ -9720,9 +9720,6 @@ struct test_mul_mat_fusion : public test_case {
                 backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
             return 2e-2;
         }
-        if (type == GGML_TYPE_MXFP8 && backend_has_feature(backend, "BLACKWELL_NATIVE_MXFP8")) {
-            return 5e-3;
-        }
         return max_nmse_err();
     }
 };

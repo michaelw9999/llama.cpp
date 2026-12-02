@@ -1144,8 +1144,7 @@ static __global__ void mul_mat_q(
 
         const int tile_x_i_max = nrows_x - it*I_dst - 1;
 
-        constexpr int rows_per_x_stride = type == GGML_TYPE_MXFP8 ? MXFP8_MMA_TILE_ROWS : 1;
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*(I_dst / rows_per_x_stride)*stride_row_x;
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I_dst*stride_row_x;
 
         // With ids the NVFP4 weight scales are per expert.
         const float * x_scale_tile    = x_scale    && ids_dst ? x_scale    + zt : x_scale;
@@ -1233,8 +1232,7 @@ static __global__ void mul_mat_q(
 
         const int tile_x_i_max = nrows_x - it*I - 1;
 
-        constexpr int rows_per_x_stride = type == GGML_TYPE_MXFP8 ? MXFP8_MMA_TILE_ROWS : 1;
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*(I / rows_per_x_stride)*stride_row_x;
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
         const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 
@@ -1310,8 +1308,7 @@ static __global__ void mul_mat_q(
 
     const int tile_x_i_max = nrows_x - it*I - 1;
 
-    constexpr int rows_per_x_stride = type == GGML_TYPE_MXFP8 ? MXFP8_MMA_TILE_ROWS : 1;
-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*(I / rows_per_x_stride)*stride_row_x;
+    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
     const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 

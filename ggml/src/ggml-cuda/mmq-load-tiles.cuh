@@ -1725,49 +1725,32 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp8(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
-    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
-    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
-    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
-    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
-    constexpr int iter_k      = ggml_cuda_mmq_get_K_vram(type, J, fallback, GGML_PREC_Q8);
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride     = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr int iter_k          = ggml_cuda_mmq_get_K_vram(type, J, fallback, GGML_PREC_Q8);
+    constexpr int threads_per_row = QK_MXFP8 / 8; // 32 threads x uint2 = 256 bytes
+    constexpr int rows_per_warp   = warp_size / threads_per_row;
+
+    static_assert(type != GGML_TYPE_MXFP8 || iter_k == QK_MXFP8);
 
     int *      x_qs = x_tile;
     uint32_t * x_sc = (uint32_t *) (x_qs + 2 * MMQ_TILE_NE_K);
 
-    static_assert(type != GGML_TYPE_MXFP8 || iter_k == QK_MXFP8);
-    static_assert(!has_fusion || I % (2 * MXFP8_MMA_TILE_ROWS) == 0);
-
-    // x already points at the tensor base; kbx0 carries the tile-space offset and stride the
-    // number of tiles per row. Codes and scales live in separate planes.
-    const int lane = int(threadIdx.x);
-    const int word = lane & 3;
+    const int tx          = threadIdx.x % threads_per_row;
+    const int row_in_warp = threadIdx.x / threads_per_row;
 
 #pragma unroll
-    for (int i0 = int(threadIdx.y) * MXFP8_MMA_TILE_ROWS; i0 < I; i0 += nwarps * MXFP8_MMA_TILE_ROWS) {
-        const bool is_gate = has_fusion && i0 >= I / 2;
-        const int  src_i0  = is_gate ? i0 - I / 2 : i0;
-        const mxfp8_tile * __restrict__ tiles = (const mxfp8_tile *) (is_gate ? x_gate : x);
-        const int64_t tile = kbx0 + int64_t(src_i0 / MXFP8_MMA_TILE_ROWS) * stride;
-        const bool valid = !fallback || src_i0 <= i_max;
-        const int dst_base = has_fusion ? 2 * src_i0 + (is_gate ? 8 : 0) : i0;
-        const int row_lo   = dst_base + (lane >> 2);
-        const int row_hi   = row_lo + (has_fusion ? 16 : 8);
-        const int sc_row   = dst_base + (has_fusion && lane >= 8 ? lane + 8 : lane);
+    for (int i0 = 0; i0 < I; i0 += rows_per_warp * nwarps) {
+        const int dst_row = i0 + threadIdx.y * rows_per_warp + row_in_warp;
+        const int src_row = fallback ? min(dst_row, i_max) : dst_row;
 
-#pragma unroll
-        for (int frag = 0; frag < QK_MXFP8_FRAGS; ++frag) {
-            const uint4 packed = valid ? tiles[tile].qs[frag][lane] : make_uint4(0, 0, 0, 0);
-            x_qs[row_lo * sram_stride + frag * 8 + word + 0] = int(packed.x);
-            x_qs[row_hi * sram_stride + frag * 8 + word + 0] = int(packed.y);
-            x_qs[row_lo * sram_stride + frag * 8 + word + 4] = int(packed.z);
-            x_qs[row_hi * sram_stride + frag * 8 + word + 4] = int(packed.w);
-            if (lane < MXFP8_MMA_TILE_ROWS) {
-                x_sc[sc_row * sram_stride + frag] = valid ? tiles[tile].sc[frag][lane] : 127;
-            }
+        const block_mxfp8 * bxi = ggml_cuda_mmq_x_row<block_mxfp8, has_fusion>(x, x_gate, kbx0, src_row, stride);
+        reinterpret_cast<uint2 *>(x_qs + dst_row * sram_stride)[tx] = reinterpret_cast<const uint2 *>(bxi->qs)[tx];
+        if (tx < QK_MXFP8 / QK_MXFP8_SUB) {
+            x_sc[dst_row * sram_stride + tx] = uint32_t(bxi->e[tx]);
         }
-    }
-    if constexpr (!has_fusion) {
-        GGML_UNUSED(x_gate);
     }
 }
 

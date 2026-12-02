@@ -539,7 +539,7 @@ static __global__ void quantize_mmq_mxfp8(
         const src_t * x_ptr, const int32_t * ids_ptr, void * vy_ptr,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int ne1, const int ne2, const int n_expert_used) {
-#if defined(BLACKWELL_MMA_AVAILABLE) && CUDART_VERSION >= 12080
+#ifdef BLACKWELL_MMA_AVAILABLE
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= ne0) {
         return;
@@ -609,7 +609,7 @@ static __global__ void quantize_mmq_mxfp8(
 #else
     GGML_UNUSED_VARS(x_ptr, ids_ptr, vy_ptr, ne00, s01, s02, s03, ne0, ne1, ne2, n_expert_used);
     NO_DEVICE_CODE;
-#endif // defined(BLACKWELL_MMA_AVAILABLE) && CUDART_VERSION >= 12080
+#endif // BLACKWELL_MMA_AVAILABLE
 }
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows

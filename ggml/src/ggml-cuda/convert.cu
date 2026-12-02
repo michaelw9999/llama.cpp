@@ -570,7 +570,7 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
         case GGML_TYPE_MXFP4:
             return dequantize_row_mxfp4_cuda;
         case GGML_TYPE_MXFP8:
-            return dequantize_block_cont_cuda<QK_MXFP8, 1, dequantize_mxfp8>;
+            return dequantize_block_cont_cuda<QK_MXFP8, QR_MXFP8, dequantize_mxfp8>;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_cuda;
         case GGML_TYPE_F8_E4M3:
@@ -634,7 +634,7 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
         case GGML_TYPE_MXFP4:
             return dequantize_row_mxfp4_cuda;
         case GGML_TYPE_MXFP8:
-            return dequantize_block_cont_cuda<QK_MXFP8, 1, dequantize_mxfp8>;
+            return dequantize_block_cont_cuda<QK_MXFP8, QR_MXFP8, dequantize_mxfp8>;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_cuda;
         case GGML_TYPE_F8_E4M3:
@@ -695,7 +695,7 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
         case GGML_TYPE_MXFP4:
             return dequantize_row_mxfp4_cuda;
         case GGML_TYPE_MXFP8:
-            return dequantize_block_cont_cuda<QK_MXFP8, 1, dequantize_mxfp8>;
+            return dequantize_block_cont_cuda<QK_MXFP8, QR_MXFP8, dequantize_mxfp8>;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_cuda;
         case GGML_TYPE_F8_E4M3:
@@ -737,7 +737,7 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_MXFP8:
-            return dequantize_block_cuda<QK_MXFP8, 1, dequantize_mxfp8>;
+            return dequantize_block_cuda<QK_MXFP8, QR_MXFP8, dequantize_mxfp8>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16>;
         default:
@@ -766,7 +766,7 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_MXFP8:
-            return dequantize_block_cuda<QK_MXFP8, 1, dequantize_mxfp8>;
+            return dequantize_block_cuda<QK_MXFP8, QR_MXFP8, dequantize_mxfp8>;
         case GGML_TYPE_F16:
             return convert_unary_cuda<half, nv_bfloat16>;
         default:
@@ -795,7 +795,7 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_MXFP8:
-            return dequantize_block_cuda<QK_MXFP8, 1, dequantize_mxfp8>;
+            return dequantize_block_cuda<QK_MXFP8, QR_MXFP8, dequantize_mxfp8>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16, float>;
         default:

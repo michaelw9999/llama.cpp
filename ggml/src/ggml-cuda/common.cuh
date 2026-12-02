@@ -40,51 +40,6 @@
 
 #include "ggml-common.h"
 
-// MXFP8 weights on Blackwell are permuted into m16n8k32 A-fragment order so each lane loads
-// one aligned 16-byte word. Codes and scales live in separate planes, each tile is 33*128 bytes
-// (so every code fragment is 128-byte aligned), and the final 16-row tile is padded.
-#define MXFP8_MMA_TILE_ROWS 16
-#define QK_MXFP8_FRAGS      (QK_MXFP8 / QK_MXFP8_SUB)
-
-struct __align__(16) mxfp8_tile {
-    uint4   qs[QK_MXFP8_FRAGS][32];                  // lane-major A fragments
-    uint8_t sc[QK_MXFP8_FRAGS][MXFP8_MMA_TILE_ROWS]; // one e8m0 per row
-};
-
-static_assert(sizeof(mxfp8_tile) == MXFP8_MMA_TILE_ROWS * sizeof(block_mxfp8),
-              "an MXFP8 tile must stay the size of the 16 blocks it replaces");
-
-static inline __host__ __device__ int64_t ggml_cuda_mxfp8_tile_rows(const int64_t ne1) {
-    return (ne1 + MXFP8_MMA_TILE_ROWS - 1) / MXFP8_MMA_TILE_ROWS;
-}
-
-static inline __host__ __device__ int64_t ggml_cuda_mxfp8_blocks_per_row(const int64_t ne0) {
-    return ne0 / QK_MXFP8;
-}
-
-static inline __host__ __device__ int64_t ggml_cuda_mxfp8_ntiles(
-        const int64_t ne0, const int64_t ne1, const int64_t nplanes) {
-    return nplanes * ggml_cuda_mxfp8_tile_rows(ne1) * ggml_cuda_mxfp8_blocks_per_row(ne0);
-}
-
-static inline __host__ __device__ size_t ggml_cuda_mxfp8_tiled_size(
-        const int64_t ne0, const int64_t ne1, const int64_t nplanes) {
-    return (size_t) ggml_cuda_mxfp8_ntiles(ne0, ne1, nplanes) * sizeof(mxfp8_tile);
-}
-
-// which lane/register of a fragment holds a given row's 4-byte word
-static inline __host__ __device__ int ggml_cuda_mxfp8_frag_lane(const int row, const int word) {
-    return ((row & 7) << 2) + (word & 3);
-}
-
-static inline __host__ __device__ int ggml_cuda_mxfp8_frag_reg(const int row, const int word) {
-    return (row >> 3) + ((word >> 2) << 1);
-}
-
-bool ggml_cuda_mxfp8_tensor_uses_tiled_layout(const ggml_tensor * tensor, int device);
-bool ggml_cuda_tensor_is_mxfp8_tiled(const ggml_tensor * tensor, int device);
-const ggml_tensor * ggml_cuda_mxfp8_tiled_root(const ggml_tensor * tensor, int device);
-
 #define STRINGIZE_IMPL(...) #__VA_ARGS__
 #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
 

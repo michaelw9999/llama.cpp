@@ -293,68 +293,6 @@ static void get_rows_cuda_float(
 }
 
 template <typename dst_t>
-static __global__ void k_get_rows_mxfp8_tiled(
-        const mxfp8_tile * __restrict__ src0, const int32_t * __restrict__ src1,
-        dst_t * __restrict__ dst, const int64_t ne00, const int64_t ne01, const int64_t ne02,
-        const int64_t ne11, const uint3 ne12_fdv,
-        const size_t s1, const size_t s2, const size_t s3,
-        const size_t s10, const size_t s11, const size_t s12) {
-    const int64_t bpr             = ggml_cuda_mxfp8_blocks_per_row(ne00);
-    const int64_t tiles_per_plane = ggml_cuda_mxfp8_tile_rows(ne01) * bpr;
-
-    for (int64_t z = blockIdx.z; z < ne11 * (int64_t) ne12_fdv.z; z += gridDim.z) {
-        for (int64_t i00 = blockIdx.y * blockDim.x + threadIdx.x; i00 < ne00; i00 += gridDim.y * blockDim.x) {
-            const int i10 = blockIdx.x;
-            const uint2 dm = fast_div_modulo((uint32_t) z, ne12_fdv);
-            const int i11 = dm.x;
-            const int i12 = dm.y;
-            const int i01 = src1[i10 * s10 + i11 * s11 + i12 * s12];
-            const int64_t plane = i12 * ne02 + i11;
-            const int64_t block = i00 / QK_MXFP8;
-            const int elem      = i00 % QK_MXFP8;
-            const int frag      = elem / QK_MXFP8_SUB;
-            const int elem_frag = elem % QK_MXFP8_SUB;
-            const int row       = i01 % MXFP8_MMA_TILE_ROWS;
-
-            const mxfp8_tile & tile = src0[plane * tiles_per_plane +
-                (i01 / MXFP8_MMA_TILE_ROWS) * bpr + block];
-            const uint4 packed = tile.qs[frag][ggml_cuda_mxfp8_frag_lane(row, elem_frag / 4)];
-            const int reg = ggml_cuda_mxfp8_frag_reg(row, elem_frag / 4);
-            const uint32_t word = reg == 0 ? packed.x : (reg == 1 ? packed.y : (reg == 2 ? packed.z : packed.w));
-            const uint8_t q = uint8_t(word >> (8 * (elem_frag & 3)));
-            const uint8_t e = tile.sc[frag][row];
-            const float d = ggml_cuda_e8m0_to_fp32(e == 0 ? 1 : e);
-            const float v = ggml_cuda_f8_e4m3_to_fp32(q);
-            dst_t * dst_row = dst + i10 * s1 + i11 * s2 + i12 * s3;
-            dst_row[i00] = ggml_cuda_cast<dst_t>(e == 0 ? __fmul_rn(__fmul_rn(v, 0.5f), d) : v * d);
-        }
-    }
-}
-
-template <typename dst_t>
-static void get_rows_cuda_mxfp8_tiled(
-        const void * src0_d, const int32_t * src1_d, dst_t * dst_d,
-        const int64_t ne00, const int64_t ne01, const int64_t ne02,
-        const int64_t ne10, const int64_t ne11, const int64_t ne12,
-        const size_t nb10, const size_t nb11, const size_t nb12,
-        const size_t nb1, const size_t nb2, const size_t nb3, cudaStream_t stream) {
-    if (ne00 == 0 || ne10 == 0 || ne11 == 0 || ne12 == 0) {
-        return;
-    }
-    GGML_ASSERT(ne12 > 0);
-    GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
-
-    const dim3 block_dims(CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
-    const int block_num_y = (ne00 + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
-    const dim3 block_nums(ne10, MIN(block_num_y, UINT16_MAX), MIN(ne11 * ne12, UINT16_MAX));
-    const uint3 ne12_fdv = init_fastdiv_values(ne12);
-    k_get_rows_mxfp8_tiled<<<block_nums, block_dims, 0, stream>>>(
-        (const mxfp8_tile *) src0_d, src1_d, dst_d, ne00, ne01, ne02, ne11, ne12_fdv,
-        nb1 / sizeof(dst_t), nb2 / sizeof(dst_t), nb3 / sizeof(dst_t),
-        nb10 / sizeof(int32_t), nb11 / sizeof(int32_t), nb12 / sizeof(int32_t));
-}
-
-template <typename dst_t>
 static void ggml_cuda_get_rows_switch_src0_type(
         const void * src0_d, const ggml_type src0_type, const int32_t * src1_d, dst_t * dst_d,
         const int64_t ne00, const size_t nb01, const size_t nb02, const size_t nb03,
@@ -521,29 +459,6 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
     GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
-
-    if (ggml_cuda_tensor_is_mxfp8_tiled(src0, ctx.device)) {
-        switch (dst->type) {
-            case GGML_TYPE_F32:
-                get_rows_cuda_mxfp8_tiled(src0->data, (const int32_t *) src1->data, (float *) dst->data,
-                    ne00, ne01, ne02, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
-                return;
-            case GGML_TYPE_I32:
-                get_rows_cuda_mxfp8_tiled(src0->data, (const int32_t *) src1->data, (int32_t *) dst->data,
-                    ne00, ne01, ne02, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
-                return;
-            case GGML_TYPE_F16:
-                get_rows_cuda_mxfp8_tiled(src0->data, (const int32_t *) src1->data, (half *) dst->data,
-                    ne00, ne01, ne02, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
-                return;
-            case GGML_TYPE_BF16:
-                get_rows_cuda_mxfp8_tiled(src0->data, (const int32_t *) src1->data, (nv_bfloat16 *) dst->data,
-                    ne00, ne01, ne02, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
-                return;
-            default:
-                GGML_ABORT("%s: unsupported dst type: %s\n", __func__, ggml_type_name(dst->type));
-        }
-    }
 
     get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
