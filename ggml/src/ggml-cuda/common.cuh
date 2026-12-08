@@ -1065,6 +1065,16 @@ static __host__ __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_f8_e4m3(flo
 #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
+// 2 packed e4m3 codes in the low 16 bits.
+static __device__ __forceinline__ float2 ggml_cuda_e4m3x2_to_fp32x2(uint32_t x2) {
+#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (x2 & 0xFFFF), __NV_E4M3);
+    return __half22float2(*reinterpret_cast<const __half2 *>(&h2));
+#else
+    return make_float2(ggml_cuda_f8_e4m3_to_fp32(x2 & 0xFF), ggml_cuda_f8_e4m3_to_fp32((x2 >> 8) & 0xFF));
+#endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
 static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_ue4m3(float x) {
 #if defined(BLACKWELL_MMA_AVAILABLE) // This is used for NVFP4 subblock scale quantizations only
     if (!(x > 0.0f)) {
@@ -1240,6 +1250,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_MXFP4> {
     static constexpr int qr = QR_MXFP4;
     static constexpr int qi = QI_MXFP4;
     static constexpr int bs = sizeof(block_mxfp4);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_MXFP8_E4M3> {
+    static constexpr int qk = QK_MXFP8_E4M3;
+    static constexpr int qr = QR_MXFP8_E4M3;
+    static constexpr int qi = QI_MXFP8_E4M3;
+    static constexpr int bs = sizeof(block_mxfp8_e4m3);
 };
 
 template<>
