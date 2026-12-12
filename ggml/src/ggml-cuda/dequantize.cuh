@@ -454,11 +454,10 @@ static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const i
 static __device__ __forceinline__ void dequantize_mxfp8_e4m3(
         const void * vx, const int64_t ib, const int iqs, float2 & v) {
     const block_mxfp8_e4m3 * x = (const block_mxfp8_e4m3 *) vx;
-    const int frag = iqs / QK_MXFP8_E4M3_SUB;
-    const uint8_t e = x[ib].e[frag];
+    const uint8_t e = x[ib].e;
     const float d = ggml_cuda_e8m0_to_fp32(e == 0 ? 1 : e);
-    const float x0 = ggml_cuda_f8_e4m3_to_fp32(x[ib].qs[frag][iqs % QK_MXFP8_E4M3_SUB + 0].bits);
-    const float x1 = ggml_cuda_f8_e4m3_to_fp32(x[ib].qs[frag][iqs % QK_MXFP8_E4M3_SUB + 1].bits);
+    const float x0 = ggml_cuda_f8_e4m3_to_fp32(x[ib].qs[iqs + 0].bits);
+    const float x1 = ggml_cuda_f8_e4m3_to_fp32(x[ib].qs[iqs + 1].bits);
 
     // keep e == 0 normal under --ftz=true by evaluating (x * 0.5f) * 2^-126
     v.x = e == 0 ? __fmul_rn(__fmul_rn(x0, 0.5f), d) : x0 * d;

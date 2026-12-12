@@ -14551,6 +14551,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 17, 2, 256, {2, 2}, {2, 2}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_BF16, 257, 1, 512, {2, 1}, {2, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_BF16, 257, 2, 512, {2, 1}, {2, 1}));
+    for (int64_t k : {32, 224, 288, 640}) {
+        for (int64_t n : {1, 2, 4, 65}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32,  17, n, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_BF16, 17, n, k, {1, 1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 257, 65, 640, {2, 1}, {2, 1}));
 
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
@@ -15084,6 +15091,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_b : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8_E4M3, type_b, 8, 3, false,  17, 1, 256));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8_E4M3, type_b, 8, 3, true,  256, 4, 512));
+        for (int64_t k : {32, 288, 640}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8_E4M3, type_b, 8, 3, false, 17,  1, k));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8_E4M3, type_b, 8, 3, true,  65,  4, k));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8_E4M3, type_b, 8, 3, false, 65, 65, k));
+        }
     }
 
     // gpt-oss issue with Vulkan mmq_id
@@ -16426,7 +16438,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             GGML_TYPE_MXFP8_E4M3, GGML_GLU_OP_SWIGLU, 1, 256, 512, true, 8, 3, true, true, true, false, {1, 1}, false, type_b));
         test_cases.emplace_back(new test_mul_mat_fusion(
             GGML_TYPE_MXFP8_E4M3, GGML_GLU_OP_SWIGLU, 4, 256, 512, true, 8, 3, false, false, true, false, {1, 1}, false, type_b));
+        test_cases.emplace_back(new test_mul_mat_fusion(
+            GGML_TYPE_MXFP8_E4M3, GGML_GLU_OP_SWIGLU, 1, 65, 640, true, 8, 3, true, true, true, false, {1, 1}, false, type_b));
+        test_cases.emplace_back(new test_mul_mat_fusion(
+            GGML_TYPE_MXFP8_E4M3, GGML_GLU_OP_SWIGLU, 4, 65, 640, true, 8, 3, false, false, true, false, {1, 1}, false, type_b));
     }
+    test_cases.emplace_back(new test_mul_mat_fusion(
+        GGML_TYPE_MXFP8_E4M3, GGML_GLU_OP_SWIGLU, 2, 65, 288, false, 1, 1, false, false, true, false, {1, 1}));
 
     // Fused gate/up + GLU on the MMQ path, only used if its tiling is efficient: ~1280 tiles per case, one case per type and GLU op.
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,   GGML_GLU_OP_SWIGLU,        17, 81920, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
@@ -16458,6 +16476,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, true, 16, 8, false));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,        17,  5120, 256, true, 16, 8, true,  false, true, true));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_MXFP8_E4M3,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, true, 16, 8, false));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_MXFP8_E4M3,  GGML_GLU_OP_SWIGLU,       150,  2560, 640, true, 16, 8, false));
     // NVFP4 with 8-bit activations requested (W4A16 checkpoints), without and with weight scales.
     test_cases.emplace_back(new test_mul_mat_fusion_w4a8(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 150,  2560, 256, true, 16, 8, false));
     test_cases.emplace_back(new test_mul_mat_fusion_w4a8(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 150, 40960, 256, false, 1, 1, false, false, true, true, { 1, 1 }));

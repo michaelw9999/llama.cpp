@@ -1724,17 +1724,17 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp8(
-        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride, const int nb) {
     constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
     constexpr int sram_stride     = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int iter_k          = ggml_cuda_mmq_get_K_vram(type, J, fallback, GGML_PREC_Q8);
-    constexpr int threads_per_row = QK_MXFP8_E4M3 / 8; // 32 threads x uint2 = 256 bytes
+    constexpr int threads_per_row = iter_k / 8; // 32 threads x uint2 = 256 bytes
     constexpr int rows_per_warp   = warp_size / threads_per_row;
     constexpr int row_step        = rows_per_warp * nwarps;
 
-    static_assert(type != GGML_TYPE_MXFP8_E4M3 || iter_k == QK_MXFP8_E4M3);
+    static_assert(type != GGML_TYPE_MXFP8_E4M3 || iter_k == 8 * QK_MXFP8_E4M3);
 
     int *      x_qs = x_tile;
     uint32_t * x_sc = (uint32_t *) (x_qs + 2 * MMQ_TILE_NE_K);
@@ -1755,12 +1755,12 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             const int src_row = fallback ? min(dst_row, i_max) : dst_row;
             bx = ggml_cuda_mmq_x_row<block_mxfp8_e4m3, has_fusion>(x, x_gate, kbx0, src_row, stride);
         }
-        reinterpret_cast<uint2 *>(x_qs + dst_row * sram_stride)[tx] = reinterpret_cast<const uint2 *>(bx->qs)[tx];
-        if (tx == 0) {
-            const uint2 e2 = *reinterpret_cast<const uint2 *>(bx->e);
-            uint4 * dst_sc = reinterpret_cast<uint4 *>(x_sc + dst_row * sram_stride);
-            dst_sc[0] = make_uint4(e2.x & 0xffu, (e2.x >> 8) & 0xffu, (e2.x >> 16) & 0xffu, e2.x >> 24);
-            dst_sc[1] = make_uint4(e2.y & 0xffu, (e2.y >> 8) & 0xffu, (e2.y >> 16) & 0xffu, e2.y >> 24);
+        uint2 q2;
+        uint8_t e;
+        ggml_cuda_mxfp8_load_8blocks(bx, nb, tx, q2, e);
+        reinterpret_cast<uint2 *>(x_qs + dst_row * sram_stride)[tx] = q2;
+        if ((tx & 3) == 0) {
+            x_sc[dst_row * sram_stride + (tx >> 2)] = e;
         }
         if constexpr (!fallback && !has_fusion) {
             bxi += row_step * stride;

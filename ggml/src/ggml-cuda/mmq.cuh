@@ -763,7 +763,7 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
         case GGML_TYPE_MXFP8_E4M3:
             return ggml_cuda_mmq_util_funcs(
                 -1,
-                ggml_cuda_mmq_load_tiles_mxfp8<type, J, fallback, has_fusion>,
+                nullptr,
                 ggml_cuda_mmq_vec_dot_mxfp8_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, has_fusion>);
         case GGML_TYPE_NVFP4:
@@ -987,7 +987,15 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+#ifdef BLACKWELL_MMA_AVAILABLE
+        if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
+            ggml_cuda_mmq_load_tiles_mxfp8<type, J, fallback, has_fusion>(
+                x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x, min(blocks_per_iter, kb0_stop - kb0));
+        } else
+#endif // BLACKWELL_MMA_AVAILABLE
+        {
+            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+        }
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
 #pragma unroll

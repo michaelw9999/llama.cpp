@@ -965,6 +965,8 @@ static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
     uint32_t bits;
     if (x == 0) {
         bits = 0x00400000;
+    } else if (x == 0xFF) {
+        bits = 0x7FC00000;
     } else {
         bits = (uint32_t) x << 23;
     }
@@ -972,7 +974,7 @@ static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
     float result;
     memcpy(&result, &bits, sizeof(float));
     return result;
-#endif // CUDART_VERSION >= 12050
+#endif // CUDART_VERSION >= 12080
 }
 
 static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
@@ -1073,6 +1075,72 @@ static __device__ __forceinline__ float2 ggml_cuda_e4m3x2_to_fp32x2(uint32_t x2)
 #else
     return make_float2(ggml_cuda_f8_e4m3_to_fp32(x2 & 0xFF), ggml_cuda_f8_e4m3_to_fp32((x2 >> 8) & 0xFF));
 #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
+// Cooperatively load up to 8 contiguous 33-byte MXFP8 blocks (264 bytes) across 32 lanes.
+// Lane l gets 8 E4M3 codes of block (l >> 2) at sub-chunk (l & 3) and its E8M0 scale; lanes past nb get 0 and e = 127.
+static __device__ __forceinline__ void ggml_cuda_mxfp8_load_8blocks(
+        const block_mxfp8_e4m3 * __restrict__ bx, const int nb, const int lane,
+        uint2 & q2, uint8_t & e) {
+    const int b = lane >> 2;
+    const int s = lane & 3;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const uint8_t * base = (const uint8_t *) bx;
+    const uintptr_t addr = (uintptr_t) base;
+    if (nb == 8 && (addr & 3u) == 0u) {
+        uint2 v0;
+        uint2 tail_v1 = make_uint2(0u, 0u);
+        if ((addr & 7u) == 0u) {
+            const uint2 * raw = reinterpret_cast<const uint2 *>(base);
+            v0 = raw[lane];
+            if (lane == 31) {
+                tail_v1 = raw[32];
+            }
+        } else {
+            const uint32_t * raw4 = reinterpret_cast<const uint32_t *>(base);
+            const uint32_t a4   = raw4[lane];
+            const uint32_t b4   = raw4[lane + 32];
+            const uint32_t tail = lane < 2 ? raw4[64 + lane] : 0u;
+            const int idx = (lane & 15) * 2;
+            const uint32_t ax  = __shfl_sync(0xFFFFFFFFu, a4, idx);
+            const uint32_t ay  = __shfl_sync(0xFFFFFFFFu, a4, idx + 1);
+            const uint32_t bx4 = __shfl_sync(0xFFFFFFFFu, b4, idx);
+            const uint32_t by4 = __shfl_sync(0xFFFFFFFFu, b4, idx + 1);
+            v0 = lane < 16 ? make_uint2(ax, ay) : make_uint2(bx4, by4);
+            const uint32_t t0 = __shfl_sync(0xFFFFFFFFu, tail, 0);
+            const uint32_t t1 = __shfl_sync(0xFFFFFFFFu, tail, 1);
+            if (lane == 31) {
+                tail_v1 = make_uint2(t0, t1);
+            }
+        }
+        uint2 v1 = make_uint2(
+            __shfl_down_sync(0xFFFFFFFFu, v0.x, 1),
+            __shfl_down_sync(0xFFFFFFFFu, v0.y, 1));
+        if (lane == 31) {
+            v1 = tail_v1;
+        }
+        // Block b's payloads for lane = 4*b + s start at byte 33*b + 1 + 8*s = 8*lane + (b + 1).
+        const int sh_b = b + 1;
+        const uint32_t w0 = sh_b == 8 ? v1.x : (sh_b >= 4 ? v0.y : v0.x);
+        const uint32_t w1 = sh_b == 8 ? v1.y : (sh_b >= 4 ? v1.x : v0.y);
+        const uint32_t w2 = sh_b >= 4 ? v1.y : v1.x;
+        const uint32_t bit_sh = (sh_b & 3) * 8;
+        q2 = make_uint2(__funnelshift_r(w0, w1, bit_sh), __funnelshift_r(w1, w2, bit_sh));
+        // Scale e[b] sits at byte 33*b = byte b of v0 in lane 4*b.
+        const uint32_t ew = (b & 4) ? v0.y : v0.x;
+        const uint32_t e_local = (ew >> ((b & 3) * 8)) & 0xFFu;
+        e = (uint8_t) __shfl_sync(0xFFFFFFFFu, e_local, lane & ~3);
+        return;
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (b < nb) {
+        const block_mxfp8_e4m3 & blk = bx[b];
+        ggml_cuda_memcpy_1<sizeof(q2), 1>(&q2, blk.qs + 8*s);
+        e = blk.e;
+    } else {
+        q2 = make_uint2(0u, 0u);
+        e = 127;
+    }
 }
 
 static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_ue4m3(float x) {

@@ -13,16 +13,14 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
 #endif
 }
 
-static __device__ __forceinline__ float mmvf_mxfp8_dot_blk(
-        const block_mxfp8_e4m3 & b, const int lane,
+static __device__ __forceinline__ float mmvf_mxfp8_dot_q2(
+        const uint2 q2, const uint8_t e,
         const float2 & tmpy0, const float2 & tmpy1, const float2 & tmpy2, const float2 & tmpy3,
         const float acc) {
-    const uint2 q2 = reinterpret_cast<const uint2 *>(b.qs)[lane];
     const float2 w0 = ggml_cuda_e4m3x2_to_fp32x2(q2.x);
     const float2 w1 = ggml_cuda_e4m3x2_to_fp32x2(q2.x >> 16);
     const float2 w2 = ggml_cuda_e4m3x2_to_fp32x2(q2.y);
     const float2 w3 = ggml_cuda_e4m3x2_to_fp32x2(q2.y >> 16);
-    const uint8_t e = b.e[lane >> 2];
     const float d = ggml_cuda_e8m0_to_fp32(e == 0 ? 1 : e);
     const float dot = (w0.x*tmpy0.x + w0.y*tmpy0.y) + (w1.x*tmpy1.x + w1.y*tmpy1.y) +
                       (w2.x*tmpy2.x + w2.y*tmpy2.y) + (w3.x*tmpy3.x + w3.y*tmpy3.y);
@@ -67,26 +65,35 @@ static __device__ __forceinline__ void mmvf_mxfp8_loop(
         float (&sumf)[ncols_dst], float (&sumf_gate)[ncols_dst]) {
     using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>;
     const T_y2 * y2 = (const T_y2 *) y;
-    for (int idx = tid; idx < nblocks*32; idx += block_size) {
-        const int blk  = idx >> 5;
-        const int lane = idx & 31;
-        const int k2   = blk*(QK_MXFP8_E4M3/2) + lane*4;
+    const int lane  = tid & 31;
+    const int b     = lane >> 2;
+    const int s     = lane & 3;
+    for (int blk0 = (tid >> 5) * 8; blk0 < nblocks; blk0 += (block_size >> 5) * 8) {
+        const int nb = min(8, nblocks - blk0);
+        const int k2 = (blk0 + b)*(QK_MXFP8_E4M3/2) + s*4;
+        uint2 q2;
+        uint8_t e;
+        ggml_cuda_mxfp8_load_8blocks(x + blk0, nb, lane, q2, e);
         if constexpr (has_fusion) {
             static_assert(ncols_dst == 1);
-            float2 tmpy0, tmpy1, tmpy2, tmpy3;
-            mmvf_mxfp8_load_y<y_aligned16>(y, y2, k2, tmpy0, tmpy1, tmpy2, tmpy3);
-            sumf[0] = mmvf_mxfp8_dot_blk(x[blk], lane, tmpy0, tmpy1, tmpy2, tmpy3, sumf[0]);
+            uint2 q2_gate = {};
+            uint8_t e_gate = 127;
             if (use_gate) {
-                sumf_gate[0] = mmvf_mxfp8_dot_blk(gate_x[blk], lane, tmpy0, tmpy1, tmpy2, tmpy3, sumf_gate[0]);
+                ggml_cuda_mxfp8_load_8blocks(gate_x + blk0, nb, lane, q2_gate, e_gate);
             }
-        } else {
-            const block_mxfp8_e4m3 & bx = x[blk];
-            const uint2 q2 = reinterpret_cast<const uint2 *>(bx.qs)[lane];
+            if (b < nb) {
+                float2 tmpy0, tmpy1, tmpy2, tmpy3;
+                mmvf_mxfp8_load_y<y_aligned16>(y, y2, k2, tmpy0, tmpy1, tmpy2, tmpy3);
+                sumf[0] = mmvf_mxfp8_dot_q2(q2, e, tmpy0, tmpy1, tmpy2, tmpy3, sumf[0]);
+                if (use_gate) {
+                    sumf_gate[0] = mmvf_mxfp8_dot_q2(q2_gate, e_gate, tmpy0, tmpy1, tmpy2, tmpy3, sumf_gate[0]);
+                }
+            }
+        } else if (b < nb) {
             const float2 w0 = ggml_cuda_e4m3x2_to_fp32x2(q2.x);
             const float2 w1 = ggml_cuda_e4m3x2_to_fp32x2(q2.x >> 16);
             const float2 w2 = ggml_cuda_e4m3x2_to_fp32x2(q2.y);
             const float2 w3 = ggml_cuda_e4m3x2_to_fp32x2(q2.y >> 16);
-            const uint8_t e = bx.e[lane >> 2];
             const float d = ggml_cuda_e8m0_to_fp32(e == 0 ? 1 : e);
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
@@ -628,7 +635,9 @@ void launch_mul_mat_vec_f_cuda(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
     const int max_nwarps_y  = std::min<int>(4, max_block_size / warp_size);
-    const int nwarps_y      = block_size_best == warp_size ? (max_nwarps_y >= 4 && nrows % 4 == 0 ? 4 : (max_nwarps_y >= 2 && nrows % 2 == 0 ? 2 : 1)) : 1;
+    const int nwarps_y      = (std::is_same_v<T, block_mxfp8_e4m3> && block_size_best == warp_size)
+        ? (max_nwarps_y >= 4 && nrows % 4 == 0 ? 4 : (max_nwarps_y >= 2 && nrows % 2 == 0 ? 2 : 1))
+        : 1;
     const int nbytes_shared = block_size_best > warp_size ? warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0) : 0;
     const dim3 block_nums(nrows / nwarps_y, nchannels_dst, nsamples_or_ntokens);
     const dim3 block_dims(block_size_best, nwarps_y, 1);
@@ -1027,8 +1036,10 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
         return false;
     }
 
-    const size_t align = type_src0 == GGML_TYPE_MXFP8_E4M3 ? sizeof(uint2) : 2*ts;
-    if (!ggml_cuda_is_aligned(src0, align)) {
+    const bool aligned = type_src0 == GGML_TYPE_MXFP8_E4M3
+        ? (src0_nb[1] % ts == 0 && src0_nb[2] % ts == 0 && src0_nb[3] % ts == 0)
+        : ggml_cuda_is_aligned(src0, 2*ts);
+    if (!aligned) {
         return false;
     }
 

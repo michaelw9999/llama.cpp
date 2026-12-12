@@ -600,7 +600,7 @@ static __global__ void quantize_mmq_mxfp8(
 
     float amax = fmaxf(fabsf(xi.x), fabsf(xi.y));
     amax = fmaxf(amax, fmaxf(fabsf(xi.z), fabsf(xi.w)));
-    amax = warp_reduce_max<QK_MXFP8_E4M3_SUB / 4>(amax);
+    amax = warp_reduce_max<QK_MXFP8_E4M3 / 4>(amax);
 
     const uint8_t e_hi = mxfp8_e8m0_from_amax(amax);
     const float inv_hi = ggml_cuda_e8m0_to_fp32((uint8_t) (254 - e_hi));
@@ -618,7 +618,7 @@ static __global__ void quantize_mmq_mxfp8(
 
     float amax_lo = fmaxf(fabsf(r.x), fabsf(r.y));
     amax_lo = fmaxf(amax_lo, fmaxf(fabsf(r.z), fabsf(r.w)));
-    amax_lo = warp_reduce_max<QK_MXFP8_E4M3_SUB / 4>(amax_lo);
+    amax_lo = warp_reduce_max<QK_MXFP8_E4M3 / 4>(amax_lo);
 
     const uint8_t e_lo = mxfp8_e8m0_from_amax(amax_lo);
     const float inv_lo = ggml_cuda_e8m0_to_fp32((uint8_t) (254 - e_lo));
@@ -642,9 +642,9 @@ static __global__ void quantize_mmq_mxfp8(
 
         ((uint32_t *) y[ib_hi].qs)[iqs / 4] = q_hi.__x;
         ((uint32_t *) y[ib_lo].qs)[iqs / 4] = q_lo.__x;
-        if (iqs % QK_MXFP8_E4M3_SUB == 0) {
-            y[ib_hi].d4[iqs / QK_MXFP8_E4M3_SUB] = e_hi;
-            y[ib_lo].d4[iqs / QK_MXFP8_E4M3_SUB] = e_lo;
+        if (iqs % QK_MXFP8_E4M3 == 0) {
+            y[ib_hi].d4[iqs / QK_MXFP8_E4M3] = e_hi;
+            y[ib_lo].d4[iqs / QK_MXFP8_E4M3] = e_lo;
         }
     }
 

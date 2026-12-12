@@ -190,6 +190,7 @@ class ModelBase:
         self._fp8_dequantized: set[str] = set()
         self._fp8_e4m3_preserved: set[str] = set()
         self._mxfp8_preserved: set[str] = set()
+        self._mxfp8_sources: dict[str, tuple[Callable[[], Tensor], Callable[[], Tensor]]] = {}
 
         # Apply heuristics to figure out typical tensor encoding based on first tensor's dtype
         # NOTE: can't use field "torch_dtype" in config.json, because some finetunes lie.
@@ -404,7 +405,7 @@ class ModelBase:
                     # E8M0 exponent stored as raw bytes or float8_e8m0fnu (MXFP8)
                     if block_size is None and weight.ndim >= 2 and weight.shape[-1] % 32 == 0 and scale.shape == (*weight.shape[:-1], weight.shape[-1] // 32):
                         block_size = (32,)
-                    scale = (scale.float() - 127.0).exp2() if scale.dtype == torch.uint8 else scale.float()
+                    scale = self._decode_e8m0(scale)
                 else:
                     scale = scale.float()
 
@@ -1205,6 +1206,8 @@ class ModelBase:
             if bid in self._gate_exp_buffer and bid in self._up_exp_buffer:
                 gate_data = self._gate_exp_buffer.pop(bid)
                 up_data = self._up_exp_buffer.pop(bid)
+                if self._mxfp8_sources and gate_data.dtype != up_data.dtype and torch.int16 in (gate_data.dtype, up_data.dtype):
+                    gate_data, up_data = (self._unpack_mxfp8(t) if t.dtype == torch.int16 else t for t in (gate_data, up_data))
                 # gate/up shape: (n_expert, n_ff, n_embd), concatenate to (n_expert, n_ff*2, n_embd)
                 fused_data = torch.cat([gate_data, up_data], dim=1)
                 fused_name = self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_UP_EXP, bid)
@@ -1240,6 +1243,8 @@ class ModelBase:
                 q_data = buf_q.pop(qkv_bid)
                 k_data = buf_k.pop(qkv_bid)
                 v_data = buf_v.pop(qkv_bid)
+                if self._mxfp8_sources and any(t.dtype == torch.int16 for t in (q_data, k_data, v_data)) and not all(t.dtype == torch.int16 for t in (q_data, k_data, v_data)):
+                    q_data, k_data, v_data = (self._unpack_mxfp8(t) if t.dtype == torch.int16 else t for t in (q_data, k_data, v_data))
                 fused_data = torch.cat([q_data, k_data, v_data], dim=0)
                 fused_name = self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_QKV, qkv_bid, suffix=suffix)
                 logger.info(f"Fused Q, K, V {suffix[1:]} into QKV for layer {qkv_bid}")
@@ -1535,6 +1540,23 @@ class ModelBase:
         return any(scale_name in self.model_tensors for scale_name in scale_names)
 
     @staticmethod
+    def _decode_e8m0(scale: Tensor) -> Tensor:
+        if scale.dtype != torch.uint8:
+            return scale.float()
+        return (scale.float() - 127.0).masked_fill(scale == 0xFF, float("nan")).exp2()
+
+    @staticmethod
+    def _dequant_mxfp8(weight: Tensor, scale: Tensor) -> Tensor:
+        s = ModelBase._decode_e8m0(scale)
+        return weight.float() * s.repeat_interleave(32, dim=-1)
+
+    @staticmethod
+    def _unpack_mxfp8(packed: Tensor) -> Tensor:
+        qs = torch.bitwise_and(packed, 0xFF).to(torch.uint8).view(torch.float8_e4m3fn).float()
+        e = torch.bitwise_and(torch.bitwise_right_shift(packed, 8), 0xFF).to(torch.uint8)
+        return qs * ModelBase._decode_e8m0(e)
+
+    @staticmethod
     def _repack_mxfp8(packed: Tensor, name: str) -> Tensor:
         block_size, type_size = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.MXFP8_E4M3]
         if packed.dtype != torch.int16 or packed.ndim < 2 or packed.shape[-1] % block_size != 0:
@@ -1545,14 +1567,11 @@ class ModelBase:
         def repack(t: Tensor) -> Tensor:
             qs = torch.bitwise_and(t, 0xFF).to(torch.uint8)
             e_exp = torch.bitwise_and(torch.bitwise_right_shift(t, 8), 0xFF).to(torch.uint8)
-            e_blocks = e_exp.reshape(*e_exp.shape[:-1], -1, 32)
+            e_blocks = e_exp.reshape(*e_exp.shape[:-1], n, block_size)
             if not torch.equal(e_blocks, e_blocks[..., :1].expand_as(e_blocks)):
                 raise ValueError(f"Cannot preserve MXFP8 for {name!r}: architecture broke 32-element MXFP8 scale grouping")
-            e = e_blocks[..., 0]
-            return torch.cat(
-                (qs.reshape(*qs.shape[:-1], n, block_size), e.reshape(*e.shape[:-1], n, block_size // 32)),
-                dim=-1,
-            ).reshape(*out_shape)
+            qs_blocks = qs.reshape(*qs.shape[:-1], n, block_size)
+            return torch.cat((e_blocks[..., :1], qs_blocks), dim=-1).reshape(*out_shape)
 
         if isinstance(packed, LazyTorchTensor):
             lazy = LazyTorchTensor(
@@ -1574,17 +1593,17 @@ class ModelBase:
         # Pair each E4M3 element with its E8M0 scale in int16 so logical shapes pass through modify_tensors intact.
         def pack_with_scale(weight: Tensor, scale: Tensor) -> Tensor:
             qs = weight.view(torch.uint8).to(torch.int16)
-            e = scale.view(torch.uint8).repeat_interleave(32, dim=-1).to(torch.int16)
+            e = scale.view(torch.uint8).repeat_interleave(block_size, dim=-1).to(torch.int16)
             return torch.bitwise_or(qs, torch.bitwise_left_shift(e, 8))
 
         candidates: dict[str, str] = {}
-        expert_groups: dict[tuple[str, str], list[str]] = {}
+        expert_groups: dict[str, list[str]] = {}
 
         for name in list(self.model_tensors.keys()):
             if not name.endswith(".weight"):
                 continue
             if (match := expert_pattern.search(name)):
-                expert_groups.setdefault((name[:match.end(1)], name[match.end():]), []).append(name)
+                expert_groups.setdefault(name[:match.end(1)], []).append(name)
             scale_name = next((s for s in (name + "_scale", name + "_scale_inv") if s in self.model_tensors), None)
             if scale_name is None:
                 continue
@@ -1593,13 +1612,10 @@ class ModelBase:
             if not (
                 weight.dtype == torch.float8_e4m3fn
                 and weight.ndim >= 2
-                and weight.shape[-1] % 32 == 0
+                and weight.shape[-1] % block_size == 0
                 and scale.dtype in e8m0_dtypes
-                and scale.shape == (*weight.shape[:-1], weight.shape[-1] // 32)
+                and scale.shape == (*weight.shape[:-1], weight.shape[-1] // block_size)
             ):
-                continue
-            if weight.shape[-1] % block_size != 0:
-                logger.warning(f"Skipping MXFP8 repack for {name!r}: row width {weight.shape[-1]} is not a multiple of {block_size}")
                 continue
             new_names = self._map_fp8_weight_names(expert_pattern.sub(r"\1.", name))
             bid = next((int(p) for p in new_names[0].split(".") if p.isdecimal()), None) if new_names else None
@@ -1619,6 +1635,7 @@ class ModelBase:
         for name, scale_name in candidates.items():
             w = self.model_tensors[name]
             s = self.model_tensors.pop(scale_name)
+            self._mxfp8_sources[name] = (w, s)
             self.model_tensors[name] = lambda w=w, s=s: pack_with_scale(w(), s())
             self._mxfp8_preserved.add(name)
 
@@ -1765,7 +1782,31 @@ class ModelBase:
                     bid = int(part)
                     break
 
-            for new_name, data_torch in (self.modify_tensors(data_torch, name, bid)):
+            qkv_saved = (
+                (self._q_buffer.get(bid), self._k_buffer.get(bid), self._v_buffer.get(bid))
+                if name in self._mxfp8_preserved and bid is not None else None
+            )
+            modified = list(self.modify_tensors(data_torch, name, bid))
+            if name in self._mxfp8_preserved:
+                block_size, _ = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.MXFP8_E4M3]
+                # Fall back to dequantized float32 if the architecture ran numeric ops or broke the block width.
+                bad_mxfp8 = any(t.dtype != torch.int16 or t.ndim < 2 or t.shape[-1] % block_size != 0 for _, t in modified)
+                if not bad_mxfp8 and not modified and bid is not None:
+                    bad_mxfp8 = any(bid in buf and buf[bid].dtype != torch.int16 for buf in (self._q_buffer, self._k_buffer, self._v_buffer))
+                if bad_mxfp8:
+                    if qkv_saved is not None and bid is not None:
+                        for buf, prev in zip((self._q_buffer, self._k_buffer, self._v_buffer), qkv_saved):
+                            if prev is None:
+                                buf.pop(bid, None)
+                            else:
+                                buf[bid] = prev
+                    self._mxfp8_preserved.discard(name)
+                    w, s = self._mxfp8_sources[name]
+                    dequantized = self._dequant_mxfp8(w(), s())
+                    old_dtype = dequantized.dtype
+                    modified = list(self.modify_tensors(dequantized, name, bid))
+
+            for new_name, data_torch in modified:
                 if (self.ple_only or self.no_ple) and not self._include_ple_tensor(new_name):
                     continue
                 n_dims = len(data_torch.shape)
