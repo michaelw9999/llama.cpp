@@ -379,6 +379,41 @@ static int test_mxfp8_e4m3(bool verbose) {
         }
     }
 
+    // OCP MX v1.1 sec 6.3: any NaN or Inf in a block must emit NaN for the entire block without affecting neighbors.
+    {
+        std::vector<float> base_in(3 * 32);
+        generate_data(0.5f, (int) base_in.size(), base_in.data());
+        std::vector<uint8_t> base_q(3 * 33);
+        traits_cpu->from_float(base_in.data(), base_q.data(), base_in.size());
+
+        const float poisons[] = { NAN, INFINITY, -INFINITY };
+        for (float poison : poisons) {
+            for (int pos : {0, 15, 31}) {
+                std::vector<float> in = base_in;
+                in[32 + pos] = poison;
+                std::vector<uint8_t> q(3 * 33);
+                std::vector<float> dq(3 * 32);
+                traits_cpu->from_float(in.data(), q.data(), in.size());
+                traits->to_float(q.data(), dq.data(), dq.size());
+
+                bool bad = q[33] != 0xFF
+                    || memcmp(q.data(), base_q.data(), 33) != 0
+                    || memcmp(q.data() + 2 * 33, base_q.data() + 2 * 33, 33) != 0;
+                for (int j = 0; j < 32 && !bad; ++j) {
+                    if (!std::isnan(dq[32 + j])) {
+                        bad = true;
+                    }
+                }
+                if (bad) {
+                    num_failed++;
+                    if (verbose) {
+                        printf("mxfp8_e4m3 non-finite propagation failed for poison=%f pos=%d (e=0x%02x)\n", poison, pos, q[33]);
+                    }
+                }
+            }
+        }
+    }
+
     // Test quantize, dequantize, and unaligned vec_dot across non-256 and 256-aligned widths.
     for (int n : {32, 64, 96, 128, 224, 256, 288, 512, 640}) {
         std::vector<float> a(n);
