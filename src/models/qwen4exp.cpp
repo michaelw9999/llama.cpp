@@ -1264,6 +1264,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
+    // finish the selection on the device before cpy_k/cpy_v so store + host gather stay in one CPU split
+    if (sel_rows) {
+        ggml_build_forward_expand(gf, sel_rows);
+        ggml_build_forward_expand(gf, sel);
+    }
+
     const auto * mctx_cur = inp->mctx;
 
     // store to KV cache
@@ -1360,7 +1366,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
     cb(gate, "gate_reshaped", il);
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -1391,10 +1396,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     }
     cb(cur, "attn_pregate", il);
 
+    // the sigmoid reads the strided gate view in place: gate the attention output per head
+    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
+    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cb(cur, "attn_gated", il);
 
     cur = build_lora_mm(model.layers[il].wo, cur);
