@@ -1054,3 +1054,116 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
     }
 }
+
+#if defined(BLACKWELL_MMA_AVAILABLE)
+static __device__ __forceinline__ void ggml_cuda_mmq_load_mxfp6_e2m3_tileB(
+        tile<8, 8, int> & t, uint32_t & scale, const block_mxfp6_e2m3_mmq * __restrict__ y_blocks_j) {
+    const int lane = int(threadIdx.x) & 31;
+    const int col  = lane >> 2;
+    const int tid  = lane & 3;
+    const block_mxfp6_e2m3_mmq & block = y_blocks_j[col];
+    int * tx = (int *) t.x;
+
+    tx[0] = (int) block.qs_u32[tid + 0];
+    tx[1] = (int) block.qs_u32[tid + 4];
+
+    const uint32_t sc = tid == 0 ? block.e : 0;
+    scale = __shfl_sync(0xFFFFFFFFu, sc, lane & ~3);
+}
+
+template <int J, bool fallback, int k_blocks>
+static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_mxfp6_e2m3(
+        const tile_mxfp6_frag * __restrict__ x_blocks, const int stride_row_x,
+        const block_mxfp6_e2m3_mmq * __restrict__ y, const int ncols_y,
+        float * __restrict__ sum, const int i_max, const float weight_scale) {
+    static_assert(k_blocks >= 1 && k_blocks <= 3, "MXFP6 MMQ path consumes one to three adjacent blocks");
+
+    typedef tile<8,  8, int>   tile_B;
+    typedef tile<16, 8, float> tile_C;
+
+    constexpr int nwarps        = ggml_cuda_mmq_get_nthreads(GGML_TYPE_MXFP6_E2M3, J, fallback, GGML_PREC_Q8) / ggml_cuda_get_physical_warp_size();
+    constexpr int I             = ggml_cuda_mmq_get_I(GGML_TYPE_MXFP6_E2M3, J, fallback, GGML_PREC_Q8);
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(GGML_TYPE_MXFP6_E2M3, J, fallback, GGML_PREC_Q8);
+    constexpr int ntx           = rows_per_warp / tile_C::I;
+    constexpr int rows_per_slab = nwarps * tile_C::I;
+    constexpr int groups_per_slab = J / tile_C::J;
+
+    const int ty = threadIdx.y;
+    const int ty_ntx_mod = ty % ntx;
+    const int ty_ntx_div = ty / ntx;
+    const block_mxfp6_e2m3_mmq * __restrict__ y_blocks = y + ty_ntx_mod * tile_C::J;
+
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+        const block_mxfp6_e2m3_mmq * __restrict__ y_blocks_j = y_blocks + j0;
+        tile_B B[k_blocks];
+        uint32_t scaleB[k_blocks];
+
+#pragma unroll
+        for (int g = 0; g < k_blocks; ++g) {
+            ggml_cuda_mmq_load_mxfp6_e2m3_tileB(B[g], scaleB[g], y_blocks_j + ncols_y*g);
+        }
+
+#pragma unroll
+        for (int slab_row0 = 0; slab_row0 < I; slab_row0 += rows_per_slab) {
+            const int i0 = slab_row0 + ty_ntx_div * rows_per_warp;
+            const int sum_j = slab_row0 / rows_per_slab * groups_per_slab + j0 / tile_C::J;
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                tile_C C = {};
+                const int row_base = i0 + n * tile_C::I;
+
+#pragma unroll
+                for (int g = 0; g < k_blocks; ++g) {
+                    mma_block_scaled_mxfp6_e2m3<fallback>(C, x_blocks + g, stride_row_x, row_base, 0, i_max, B[g], scaleB[g]);
+                }
+
+                float * __restrict__ sum_n = sum + (sum_j + n) * tile_C::ne;
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    sum_n[l] += weight_scale * C.x[l];
+                }
+            }
+        }
+    }
+}
+
+template <int J, bool fallback, int nsum>
+static __device__ __forceinline__ void ggml_cuda_mmq_accumulate_mxfp6_e2m3(
+        const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
+        const int stride_row_x, const int ncols_y, const int tile_x_max_i,
+        const int kb0_start, const int kb0_stop, const int scale_channel, float (&sum)[nsum]) {
+    const block_mxfp6_e2m3_mmq * __restrict__ y_mx = reinterpret_cast<const block_mxfp6_e2m3_mmq *>(y);
+    const tensor_mxfp6 * __restrict__ x_tensor = (const tensor_mxfp6 *) x;
+    float weight_scale = x_tensor->weight_scales ? x_tensor->weight_scales[scale_channel] : x_tensor->weight_scale;
+    float input_scale  = x_tensor->input_scales  ? x_tensor->input_scales[scale_channel]  : x_tensor->input_scale;
+    weight_scale = weight_scale > 0.0f && isfinite(weight_scale) ? weight_scale : 1.0f;
+    input_scale  = input_scale  > 0.0f && isfinite(input_scale) ? input_scale  : 1.0f;
+
+    const tile_mxfp6_frag * __restrict__ x_blocks =
+        (const tile_mxfp6_frag *) ((const char *) x_tensor + MXFP6_HEADER_OFFSET) + offset_x;
+
+    int k_block = kb0_start;
+    for (; k_block + 3 - 1 < kb0_stop; k_block += 3) {
+        ggml_cuda_mmq_vec_dot_mxfp6_e2m3<J, fallback, 3>(
+            x_blocks + k_block, stride_row_x, y_mx + ncols_y*k_block,
+            ncols_y, sum, tile_x_max_i, weight_scale);
+    }
+    if (k_block + 1 < kb0_stop) {
+        ggml_cuda_mmq_vec_dot_mxfp6_e2m3<J, fallback, 2>(
+            x_blocks + k_block, stride_row_x, y_mx + ncols_y*k_block,
+            ncols_y, sum, tile_x_max_i, weight_scale);
+    } else if (k_block < kb0_stop) {
+        ggml_cuda_mmq_vec_dot_mxfp6_e2m3<J, fallback, 1>(
+            x_blocks + k_block, stride_row_x, y_mx + ncols_y*k_block,
+            ncols_y, sum, tile_x_max_i, weight_scale);
+    }
+
+    if (input_scale != 1.0f) {
+#pragma unroll
+        for (int i = 0; i < nsum; ++i) {
+            sum[i] *= input_scale;
+        }
+    }
+}
+#endif // BLACKWELL_MMA_AVAILABLE

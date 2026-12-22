@@ -9,6 +9,13 @@
 #include "convert.cuh"
 #include <cstdint>
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDACC__) && defined(__has_include)
+#if __has_include(<cuda_fp6.h>)
+#include <cuda_fp6.h>
+#define GGML_CUDA_MXFP6_E2M3_NATIVE_FP6
+#endif // __has_include(<cuda_fp6.h>)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDACC__) && defined(__has_include)
+
 // HIP char4 can contain unsigned plain char. Q8_1 codes must be signed.
 struct alignas(4) mmq_i8x4 { int8_t x, y, z, w; };
 static_assert(sizeof(mmq_i8x4) == 4);
@@ -587,6 +594,126 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
         }
     }
     GGML_UNUSED(n_expert_used);
+}
+
+#ifdef BLACKWELL_MMA_AVAILABLE
+static __device__ __forceinline__ uint8_t mxfp6_e2m3_scale_code_from_amax(float amax) {
+    if (!(amax > 0.0f) || !isfinite(amax)) {
+        return 127;
+    }
+
+    const float scaled = amax * (1.0f / 7.5f);
+    const uint32_t bits = __float_as_uint(scaled);
+    const int exp_bits = int((bits >> 23) & 0xff);
+    int code = 0;
+    if (exp_bits != 0) {
+        const int exp = exp_bits - 127;
+        const int mantissa = int(bits & 0x007fffff);
+        code = exp + (mantissa != 0) + 127;
+    }
+    code = max(0, min(254, code));
+    return (uint8_t) code;
+}
+
+static __device__ __forceinline__ uint8_t mxfp6_e2m3_quant(float x, float inv_scale) {
+    if (!isfinite(x) || x == 0.0f || !(inv_scale > 0.0f)) {
+        return 0;
+    }
+
+#if defined(GGML_CUDA_MXFP6_E2M3_NATIVE_FP6)
+    const __nv_fp6_storage_t raw = __nv_cvt_float_to_fp6(x * inv_scale, __NV_E2M3, cudaRoundNearest);
+    return (uint8_t) (raw & 0x3Fu);
+#else
+    const int sign = x < 0.0f ? 0x20 : 0x00;
+    const float q = fabsf(x) * inv_scale * 8.0f;
+    int code = 0;
+    if (q < 15.5f) {
+        code = max(0, min(15, __float2int_rn(q)));
+    } else if (q < 31.0f) {
+        const int mantissa = __float2int_rn((q - 16.0f) * 0.5f);
+        code = 16 + max(0, min(7, mantissa));
+    } else {
+        const int mantissa = __float2int_rn((q - 32.0f) * 0.25f);
+        code = 24 + max(0, min(7, mantissa));
+    }
+    return (uint8_t) (sign | code);
+#endif // defined(GGML_CUDA_MXFP6_E2M3_NATIVE_FP6)
+}
+
+#endif // BLACKWELL_MMA_AVAILABLE
+
+template <typename src_t, bool has_ids, bool has_scale>
+static __global__ void quantize_mmq_mxfp6_e2m3(const src_t * __restrict__ x,
+                                               const int32_t * __restrict__ ids,
+                                               const int32_t * __restrict__ ids_expert,
+                                               void * __restrict__ vy,
+                                               const float * __restrict__ scale_activation,
+                                               const int64_t scale_activation_ne,
+                                               const int64_t ne00,
+                                               const int64_t s01,
+                                               const int64_t s02,
+                                               const int64_t s03,
+                                               const int64_t ne0,
+                                               const int64_t ne1,
+                                               const int64_t ne2) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+    constexpr int warps_per_block = 8;
+    const int64_t k_block = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t i1 = int64_t(blockIdx.x) * warps_per_block + warp;
+    if (i1 >= ne1) {
+        return;
+    }
+    const int64_t i2 = blockIdx.z % ne2;
+    const int64_t i3 = blockIdx.z / ne2;
+    ggml_cuda_pdl_sync();
+    const int64_t i01 = has_ids ? ids[i1] : i1;
+
+    float inv_input_scale = 1.0f;
+    if constexpr (has_scale) {
+        if (lane == 0) {
+            const int64_t scale_idx = scale_activation_ne == 1 ? 0 :
+                (has_ids ? ids_expert[i1] : i2 / (ne2 / scale_activation_ne));
+            if (scale_idx >= 0 && scale_idx < scale_activation_ne) {
+                const float scale = scale_activation[scale_idx];
+                if (scale > 0.0f && isfinite(scale)) {
+                    inv_input_scale = 1.0f / scale;
+                }
+            }
+        }
+        inv_input_scale = __shfl_sync(0xFFFFFFFFu, inv_input_scale, 0);
+    }
+
+    const int64_t blocks_per_col = (ne0 + QK_MXFP6_E2M3 - 1) / QK_MXFP6_E2M3;
+    if (k_block >= blocks_per_col) {
+        return;
+    }
+
+    const int64_t batch_offset = (int64_t) blockIdx.z * (blocks_per_col * ne1);
+    block_mxfp6_e2m3_mmq * y = (block_mxfp6_e2m3_mmq *) vy + batch_offset + k_block * ne1 + i1;
+
+    const int64_t base_idx = i3 * s03 + i2 * s02 + i01 * s01;
+    const int64_t i00 = k_block * QK_MXFP6_E2M3 + lane;
+    const float loaded = i01 >= 0 && i00 < ne00 ? ggml_cuda_cast<float>(x[base_idx + i00]) * inv_input_scale : 0.0f;
+    const float val = isfinite(loaded) ? loaded : 0.0f;
+
+    const float amax = warp_reduce_max<QK_MXFP6_E2M3>(fabsf(val));
+    const uint8_t scale_code = mxfp6_e2m3_scale_code_from_amax(amax);
+    const float scale = ggml_cuda_e8m0_to_fp32(scale_code);
+    const float inv_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
+    const uint32_t code = (uint32_t) mxfp6_e2m3_quant(val, inv_scale);
+
+    if (lane == 0) {
+        y->e = scale_code;
+    }
+
+    ((uint8_t *) y->qs_u32)[lane] = (uint8_t) (code & 0x3Fu);
+#else
+    GGML_UNUSED_VARS(x, ids, ids_expert, vy, scale_activation, scale_activation_ne, ne00, s01, s02, s03, ne0, ne1, ne2);
+    NO_DEVICE_CODE;
+#endif // defined(BLACKWELL_MMA_AVAILABLE)
 }
 
 #ifdef BLACKWELL_MMA_AVAILABLE
@@ -1594,6 +1721,42 @@ void quantize_mmq_fp4_cuda(
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
         quantize_mmq_fp4_cuda(x_t, ids, vy, scale, type_src0, use_aligned_float8, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
+    });
+}
+
+void quantize_mmq_mxfp6_e2m3_cuda(
+        const void * x, const ggml_type type_src1, const int32_t * ids, const int32_t * ids_expert, void * vy,
+        const ggml_type type_src0, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
+        const float * scale_activation, const int64_t scale_activation_ne, cudaStream_t stream) {
+    GGML_ASSERT(type_src0 == GGML_TYPE_MXFP6_E2M3);
+    if (ne0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0) {
+        return;
+    }
+    GGML_ASSERT(!scale_activation || (scale_activation_ne > 0 &&
+        (scale_activation_ne == 1 || (ids ? ids_expert != nullptr : ne2 % scale_activation_ne == 0))));
+    constexpr int warps_per_block = 8;
+    const int64_t block_num_y = (ne0 + QK_MXFP6_E2M3 - 1) / QK_MXFP6_E2M3;
+    const dim3 num_blocks((ne1 + warps_per_block - 1) / warps_per_block, block_num_y, ne2 * ne3);
+    const dim3 block_size(warps_per_block * QK_MXFP6_E2M3, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(num_blocks, block_size, 0, stream);
+    quantize_launch_typed(x, type_src1, [&](auto * x_t) {
+        using src_t = std::remove_cv_t<std::remove_pointer_t<decltype(x_t)>>;
+        const auto launch = [&](auto kernel) {
+            ggml_cuda_kernel_launch(kernel, launch_params,
+                x_t, ids, ids_expert, vy, scale_activation, scale_activation_ne, ne00, s01, s02, s03, ne0, ne1, ne2);
+        };
+        if (ids) {
+            if (scale_activation) {
+                launch(quantize_mmq_mxfp6_e2m3<src_t, true, true>);
+            } else {
+                launch(quantize_mmq_mxfp6_e2m3<src_t, true, false>);
+            }
+        } else if (scale_activation) {
+            launch(quantize_mmq_mxfp6_e2m3<src_t, false, true>);
+        } else {
+            launch(quantize_mmq_mxfp6_e2m3<src_t, false, false>);
+        }
     });
 }
 

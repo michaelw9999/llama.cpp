@@ -303,6 +303,22 @@ static int test_f8_e4m3(bool verbose) {
     return num_failed;
 }
 
+static int test_mxfp6_e2m3_tiles() {
+    constexpr auto type = GGML_TYPE_MXFP6_E2M3;
+    constexpr size_t header = 32;
+    constexpr size_t tile = 832;
+    // 17 rows occupy two 16-row tiles. Check the last scale byte of the last fragment.
+    alignas(16) uint8_t data[header + 2*tile] = {};
+    std::vector<float> x(17*64, 1.0f);
+    const size_t bytes = ggml_quantize_chunk(type, x.data(), data + header, 0, 17, 64, nullptr);
+    if (bytes != 2*tile || !ggml_validate_row_data(type, data, sizeof(data)) ||
+            ggml_validate_row_data(type, data, sizeof(data) - 1)) {
+        return 1;
+    }
+    data[sizeof(data) - 1] = 0xff;
+    return ggml_validate_row_data(type, data, sizeof(data)) ? 1 : 0;
+}
+
 static int test_mxfp8_e4m3(bool verbose) {
     const auto * traits = ggml_get_type_traits(GGML_TYPE_MXFP8_E4M3);
     const auto * traits_cpu = ggml_get_type_traits_cpu(GGML_TYPE_MXFP8_E4M3);
@@ -684,6 +700,7 @@ int main(int argc, char * argv[]) {
 
     num_failed += test_vec_dot_f32(verbose);
     num_failed += test_f8_e4m3(verbose);
+    num_failed += test_mxfp6_e2m3_tiles();
     num_failed += test_mxfp8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);

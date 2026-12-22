@@ -87,6 +87,9 @@ struct test_mul_mat : public test_case {
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
+        if (type_a == GGML_TYPE_MXFP6_E2M3 && backend_has_feature(backend, "BLACKWELL_NATIVE_MXFP6")) {
+            return 2e-2;
+        }
         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
         if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) &&
                 !graph_mul_mat_hi_prec_act(gf, GGML_OP_MUL_MAT) &&
@@ -484,6 +487,9 @@ struct test_mul_mat_id : public test_case {
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
+        if (type_a == GGML_TYPE_MXFP6_E2M3 && backend_has_feature(backend, "BLACKWELL_NATIVE_MXFP6")) {
+            return 2e-2;
+        }
         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
         if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) &&
                 !graph_mul_mat_hi_prec_act(gf, GGML_OP_MUL_MAT_ID) &&
@@ -1186,6 +1192,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+    // Partial 16-row tiles, matrix-vector and matrix-matrix paths, and expert planes.
+    for (int n : {1, 2, 65}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 17, n, 256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 8, 3, false, 17, n, 256));
+    }
+
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 64, 1, 256, {1, 1}, {2, 2}));
     for (int64_t m : {17, 64, 127, 128, 129}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, m, 2, 256, {1, 1}, {1, 1}));

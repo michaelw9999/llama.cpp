@@ -2,6 +2,13 @@
 
 #include "common.cuh"
 
+struct block_mxfp6_e2m3_mmq {
+    uint32_t qs_u32[QK_MXFP6_E2M3 / 4];
+    uint8_t  e;
+    uint8_t  pad[3];
+};
+static_assert(sizeof(block_mxfp6_e2m3_mmq) == 36, "Unexpected MXFP6 activation block size");
+
 template <ggml_type type>
 struct ggml_cuda_type_traits;
 
@@ -98,6 +105,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_MXFP8_E4M3> {
     static constexpr int qr = QR_MXFP8_E4M3;
     static constexpr int qi = QI_MXFP8_E4M3;
     static constexpr int bs = sizeof(block_mxfp8_e4m3);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_MXFP6_E2M3> {
+    static constexpr int qk = QK_MXFP6_E2M3;
+    static constexpr int qr = QR_MXFP6_E2M3;
+    static constexpr int qi = QI_MXFP6_E2M3;
+    static constexpr int bs = MXFP6_ROW_BYTES / MXFP6_TILE_FRAGS;
 };
 
 template<>
