@@ -5,16 +5,16 @@ import pytest
 from gguf.gguf_reader import GGUFReader
 
 
-def _write_gguf(path, n_dims_field, dims, offset=0):
+def _write_gguf(path, n_dims_field, dims, offset=0, dtype=0, payload=None):
     buf = b'GGUF' + struct.pack('<IQQ', 3, 1, 0)  # version 3, 1 tensor, 0 kv
     name = b'bad_tensor'
     buf += struct.pack('<Q', len(name)) + name
     buf += struct.pack('<I', n_dims_field)
     for d in dims:
         buf += struct.pack('<Q', d)
-    buf += struct.pack('<I', 0)  # dtype F32
+    buf += struct.pack('<I', dtype)
     buf += struct.pack('<Q', offset)  # tensor offset
-    buf += b'\x00' * 64
+    buf += b'\x00' * 64 if payload is None else b'\x00' * (-len(buf) % 32) + payload
     path.write_bytes(buf)
 
 
@@ -43,3 +43,16 @@ def test_tensor_offset_no_uint64_wraparound(tmp_path):
     _write_gguf(p, 1, [4], offset=2**64 - 1)
     with pytest.raises(ValueError, match='exceeds file size'):
         GGUFReader(p)
+
+
+def test_mxfp6_tiled_planes(tmp_path):
+    path = tmp_path / 'mxfp6.gguf'
+    payload = bytes(32 + 2 * 2 * 832)
+    _write_gguf(path, 3, [64, 17, 2], dtype=50, payload=payload)
+    tensor = GGUFReader(path).tensors[0]
+    assert tensor.shape.tolist() == [64, 17, 2]
+    assert tensor.n_elements == 64 * 17 * 2
+    assert tensor.n_bytes == len(payload) == tensor.data.size
+    _write_gguf(path, 3, [64, 17, 2], dtype=50, payload=payload[:-1])
+    with pytest.raises(ValueError, match='exceeds file size'):
+        GGUFReader(path)
