@@ -1964,8 +1964,7 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         tensor_mxfp6 * header = (tensor_mxfp6 *) result->data;
         header->weight_scale  = 1.0f;
         header->input_scale   = 1.0f;
-        header->weight_scales = NULL;
-        header->input_scales  = NULL;
+        memset(header->reserved, 0, sizeof(header->reserved));
     }
 
     // a view stays inside its source, over the bytes its strides actually reach

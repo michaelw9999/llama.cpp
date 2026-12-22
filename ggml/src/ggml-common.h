@@ -291,13 +291,10 @@ typedef struct {
 typedef struct GGML_ALIGN(16) {
     float         weight_scale;
     float         input_scale;
-    const float * weight_scales;
-    const float * input_scales;
-#if !defined(__cplusplus)
-    tile_mxfp6    tiles[];
-#endif
+    uint8_t       reserved[24]; // No runtime pointers in serialized weights; scales belong to the matmul.
 } tensor_mxfp6;
-#define MXFP6_HEADER_OFFSET sizeof(tensor_mxfp6) // the tensorscales offset the tiles
+static_assert(sizeof(tensor_mxfp6) == 32, "wrong mxfp6 header size");
+#define MXFP6_HEADER_OFFSET sizeof(tensor_mxfp6)
 static_assert(sizeof(tile_mxfp6_frag) == MXFP6_TILE_BYTES / MXFP6_TILE_FRAGS, "wrong mxfp6 tile fragment size/padding");
 static_assert(sizeof(tile_mxfp6) == MXFP6_TILE_BYTES, "wrong mxfp6 tile size/padding");
 

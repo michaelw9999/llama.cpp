@@ -271,14 +271,14 @@ static __device__ __forceinline__ int mxfp6_e2m3_dp4a_operand(const uint32_t cod
 #if defined(BLACKWELL_MMA_AVAILABLE)
 static __device__ __forceinline__ float vec_dot_mxfp6_e2m3_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const uint32_t block_rel, const int iqs,
-    const uint32_t row_in_tile, const uint32_t channel_x) {
+    const uint32_t row_in_tile) {
 
     static_assert(VDR_MXFP6_E2M3_Q8_1_MMVQ <= 8, "MXFP6_E2M3 MMVQ VDR must stay within one scale fragment.");
 
     const tensor_mxfp6 * tensor = (const tensor_mxfp6 *) vbq;
     const tile_mxfp6_frag & frag_block =
         ((const tile_mxfp6_frag *) ((const char *) tensor + MXFP6_HEADER_OFFSET))[block_rel];
-    float tensor_scale = tensor->weight_scales ? tensor->weight_scales[channel_x] : tensor->weight_scale;
+    float tensor_scale = tensor->weight_scale;
     tensor_scale = tensor_scale > 0.0f && isfinite(tensor_scale) ? tensor_scale : 1.0f;
 
     const int frag = iqs >> 3;

@@ -804,7 +804,7 @@ static __device__ __forceinline__ float vec_dot_mmvq(
     if constexpr (type == GGML_TYPE_MXFP6_E2M3) {
 #ifdef BLACKWELL_MMA_AVAILABLE
         return vec_dot_mxfp6_e2m3_q8_1(vx, y, offset + (row / MXFP6_TILE_ROWS)*stride_row + kbx,
-                                       kqs, row % MXFP6_TILE_ROWS, channel);
+                                       kqs, row % MXFP6_TILE_ROWS);
 #else
         GGML_UNUSED_VARS(vx, y, offset, stride_row, row, kbx, kqs, channel);
         NO_DEVICE_CODE;
@@ -2136,7 +2136,7 @@ static __global__ __launch_bounds__(32*warps_per_tile, GGML_CUDA_MXFP6_DIRECT_FP
         for (int w = 0; w < warps_per_tile; ++w) {
             sum += partial[row_in_tile][w];
         }
-        float tensor_scale = tensor->weight_scales ? tensor->weight_scales[channel_x] : tensor->weight_scale;
+        float tensor_scale = tensor->weight_scale;
         tensor_scale = tensor_scale > 0.0f && isfinite(tensor_scale) ? tensor_scale : 1.0f;
         dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row_base + row_in_tile] = tensor_scale * sum;
     }
@@ -2221,9 +2221,9 @@ static __global__ __launch_bounds__(32*warps_per_tile, GGML_CUDA_MXFP6_DIRECT_FP
             gate_sum += partial[1][row_in_tile][w];
         }
 
-        float tensor_scale = tensor_x->weight_scales ? tensor_x->weight_scales[channel_x] : tensor_x->weight_scale;
+        float tensor_scale = tensor_x->weight_scale;
         tensor_scale = tensor_scale > 0.0f && isfinite(tensor_scale) ? tensor_scale : 1.0f;
-        float gate_tensor_scale = tensor_gate->weight_scales ? tensor_gate->weight_scales[channel_x] : tensor_gate->weight_scale;
+        float gate_tensor_scale = tensor_gate->weight_scale;
         gate_tensor_scale = gate_tensor_scale > 0.0f && isfinite(gate_tensor_scale) ? gate_tensor_scale : 1.0f;
         float result = tensor_scale * sum;
         float gate_value = gate_tensor_scale * gate_sum;
@@ -2263,7 +2263,7 @@ static __global__ __launch_bounds__(32*warps_per_tile, 1) void mul_mat_vec_mxfp6
     const tile_mxfp6_frag * x = (const tile_mxfp6_frag *) ((const char *) tensor + MXFP6_HEADER_OFFSET) +
         (sample_dst*int(gridDim.y) + channel_dst)*stride_channel_x + tile_row*blocks_per_row_x;
     const block_q8_1 * y_cur = y + sample_dst*stride_sample_y + channel_dst*stride_channel_y;
-    float tensor_scale = tensor->weight_scales ? tensor->weight_scales[channel_dst] : tensor->weight_scale;
+    float tensor_scale = tensor->weight_scale;
     tensor_scale = tensor_scale > 0.0f && isfinite(tensor_scale) ? tensor_scale : 1.0f;
 
     const int warp_id = threadIdx.y;
@@ -2335,7 +2335,7 @@ static __global__ __launch_bounds__(32*warps_per_tile, 1) void mul_mat_vec_mxfp6
     const tile_mxfp6_frag * x = (const tile_mxfp6_frag *) ((const char *) tensor + MXFP6_HEADER_OFFSET) +
         channel_x*stride_channel_x + tile_row*blocks_per_row_x;
     const block_q8_1 * y_cur = y + channel_y*stride_channel_y + token_idx*stride_col_y;
-    float tensor_scale = tensor->weight_scales ? tensor->weight_scales[channel_x] : tensor->weight_scale;
+    float tensor_scale = tensor->weight_scale;
     tensor_scale = tensor_scale > 0.0f && isfinite(tensor_scale) ? tensor_scale : 1.0f;
 
     const int warp_id = threadIdx.y;

@@ -136,18 +136,14 @@ static __global__ void k_get_rows_float_vec(
 template<typename dst_t>
 static __global__ void k_get_rows_mxfp6_e2m3_bw(
         const void * __restrict__ src0, const int32_t * __restrict__ src1, dst_t * __restrict__ dst,
-        const int64_t ne00, const int64_t ne01,
+        const int64_t ne00,
         const int64_t ne11, const int64_t ne12,
         const size_t s1, const size_t s2, const size_t s3,
-        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb02, const size_t nb03,
         const size_t s10, const size_t s11, const size_t s12) {
 
     const tensor_mxfp6 * __restrict__ tensor = (const tensor_mxfp6 *) src0;
     const int64_t frags_per_row = ggml_cuda_mxfp6_e2m3_frags_per_row(ne00);
-    const int64_t tile_rows = (ne01 + MXFP6_TILE_ROWS - 1) / MXFP6_TILE_ROWS;
-    const int64_t frags_per_plane = tile_rows * frags_per_row;
-    const size_t row_major_plane_bytes = nb01 * (size_t) ne01;
-
     for (int64_t z = blockIdx.z; z < ne11*ne12; z += gridDim.z) {
         for (int64_t i00 = blockIdx.y*blockDim.x + threadIdx.x; i00 < ne00; i00 += gridDim.y*blockDim.x) {
             const int i10 = blockIdx.x;
@@ -156,9 +152,8 @@ static __global__ void k_get_rows_mxfp6_e2m3_bw(
             const int row = src1[i10*s10 + i11*s11 + i12*s12];
 
             const size_t plane_bytes = (size_t) i11 * nb02 + (size_t) i12 * nb03;
-            const int64_t plane = row_major_plane_bytes == 0 ? 0 : (int64_t) (plane_bytes / row_major_plane_bytes);
             const tile_mxfp6_frag * __restrict__ frags =
-                (const tile_mxfp6_frag *) ((const char *) tensor + MXFP6_HEADER_OFFSET) + plane * frags_per_plane;
+                (const tile_mxfp6_frag *) ((const char *) tensor + MXFP6_HEADER_OFFSET + plane_bytes);
 
             const int64_t frag_col = i00 / QK_MXFP6_E2M3;
             const int rem = i00 - frag_col * QK_MXFP6_E2M3;
@@ -169,7 +164,7 @@ static __global__ void k_get_rows_mxfp6_e2m3_bw(
 
             const uint32_t q4 = ggml_cuda_mxfp6_e2m3_frag_codes_to_lanes(frag, row_in_tile, word);
             const uint8_t code = (q4 >> (8 * lane_byte)) & 0x3F;
-            const float tensor_scale = tensor->weight_scale;
+            const float tensor_scale = tensor->weight_scale > 0.0f ? tensor->weight_scale : 1.0f;
             const uint8_t scale_code = frag.scale[((row_in_tile & 7) * 4) + (row_in_tile >> 3)];
             const float scale = tensor_scale * ggml_cuda_e8m0_to_fp32(scale_code) *
                 (1.0f / 8.0f);
@@ -346,7 +341,7 @@ static void get_rows_cuda_float(
 template<typename dst_t>
 static void get_rows_cuda_mxfp6_e2m3_bw(
         const void * src0_d, const int32_t * src1_d, dst_t * dst_d,
-        const int64_t ne00, const int64_t ne01, const size_t nb01, const size_t nb02, const size_t nb03,
+        const int64_t ne00, const size_t nb02, const size_t nb03,
         const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11, const size_t nb12,
         const size_t nb1, const size_t nb2, const size_t nb3,
         cudaStream_t stream) {
@@ -363,13 +358,13 @@ static void get_rows_cuda_mxfp6_e2m3_bw(
     const size_t s12 = nb12 / sizeof(int32_t);
 
     k_get_rows_mxfp6_e2m3_bw<<<block_nums, block_dims, 0, stream>>>(
-        src0_d, src1_d, dst_d, ne00, ne01, ne11, ne12, s1, s2, s3, nb01, nb02, nb03, s10, s11, s12);
+        src0_d, src1_d, dst_d, ne00, ne11, ne12, s1, s2, s3, nb02, nb03, s10, s11, s12);
 }
 
 template <typename dst_t>
 static void ggml_cuda_get_rows_switch_src0_type(
         const void * src0_d, const ggml_type src0_type, const int32_t * src1_d, dst_t * dst_d,
-        const int64_t ne00, const int64_t ne01,
+        const int64_t ne00,
         const size_t nb01, const size_t nb02, const size_t nb03,
         const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11, const size_t nb12,
         const size_t nb1, const size_t nb2, const size_t nb3,
@@ -498,7 +493,7 @@ static void ggml_cuda_get_rows_switch_src0_type(
         case GGML_TYPE_MXFP6_E2M3:
             GGML_ASSERT(ne00 % QK_MXFP6_E2M3 == 0);
             get_rows_cuda_mxfp6_e2m3_bw(src0_d, src1_d, dst_d,
-                ne00, ne01, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+                ne00, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         default:
             GGML_ABORT("%s: unsupported src0 type: %s\n", __func__, ggml_type_name(src0_type));
@@ -507,26 +502,26 @@ static void ggml_cuda_get_rows_switch_src0_type(
 
 void get_rows_cuda(
         const void * src0_d, ggml_type src0_type, const int32_t * src1_d, void * dst_d, ggml_type dst_type,
-        int64_t ne00, int64_t ne01, size_t nb01, size_t nb02, size_t nb03,
+        int64_t ne00, size_t nb01, size_t nb02, size_t nb03,
         int64_t ne10, int64_t ne11, int64_t ne12, size_t nb10, size_t nb11, size_t nb12,
         size_t nb1, size_t nb2, size_t nb3,
         cudaStream_t stream) {
     switch (dst_type) {
         case GGML_TYPE_F32:
             ggml_cuda_get_rows_switch_src0_type(src0_d, src0_type, src1_d, (float *) dst_d,
-                ne00, ne01, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_I32:
             ggml_cuda_get_rows_switch_src0_type(src0_d, src0_type, src1_d, (int32_t *) dst_d,
-                ne00, ne01, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_F16:
             ggml_cuda_get_rows_switch_src0_type(src0_d, src0_type, src1_d, (half *) dst_d,
-                ne00, ne01, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_BF16:
             ggml_cuda_get_rows_switch_src0_type(src0_d, src0_type, src1_d, (nv_bfloat16 *) dst_d,
-                ne00, ne01, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         default:
             GGML_ABORT("%s: unsupported dst type: %s\n", __func__, ggml_type_name(dst_type));
@@ -549,7 +544,7 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
 
     get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
-        ne00, ne01, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+        ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
 }
 
 void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

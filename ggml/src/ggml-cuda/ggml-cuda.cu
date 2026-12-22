@@ -1237,12 +1237,6 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     }
 #endif // GGML_USE_HIP
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
-    if (tensor->type == GGML_TYPE_MXFP6_E2M3 && offset == 0 && size >= MXFP6_HEADER_OFFSET) {
-        tensor_mxfp6 header;
-        memcpy(&header, data, MXFP6_HEADER_OFFSET);
-        ggml_cuda_mxfp6_e2m3_patch_tensor_header(tensor, &header);
-        CUDA_CHECK(cudaMemcpyAsync(tensor->data, &header, MXFP6_HEADER_OFFSET, cudaMemcpyHostToDevice, cudaStreamPerThread));
-    }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -2393,12 +2387,6 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
-    if (tensor->type == GGML_TYPE_MXFP6_E2M3 && offset == 0 && size >= MXFP6_HEADER_OFFSET) {
-        tensor_mxfp6 header;
-        memcpy(&header, data, MXFP6_HEADER_OFFSET);
-        ggml_cuda_mxfp6_e2m3_patch_tensor_header(tensor, &header);
-        CUDA_CHECK(cudaMemcpyAsync(tensor->data, &header, MXFP6_HEADER_OFFSET, cudaMemcpyHostToDevice, cuda_ctx->stream()));
-    }
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -3702,7 +3690,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
                 const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;
                 // The tiled MXFP6 kernels require native Blackwell MMA and the full tensor header.
-                if (a->type == GGML_TYPE_MXFP6_E2M3 && (!blackwell_mma_available(cc_dev) || a->view_src)) {
+                if (a->type == GGML_TYPE_MXFP6_E2M3 && (!blackwell_mma_available(cc_dev) || a->view_src || !ggml_is_contiguous(a) ||
+                        (ggml_get_src_scale(op, 1) && !ggml_is_contiguous(ggml_get_src_scale(op, 1))))) {
                     return false;
                 }
                 // the BF16 result paths are not tested on NVIDIA GPUs below compute capability 8.0

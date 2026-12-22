@@ -1132,11 +1132,11 @@ template <int J, bool fallback, int nsum>
 static __device__ __forceinline__ void ggml_cuda_mmq_accumulate_mxfp6_e2m3(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
         const int stride_row_x, const int ncols_y, const int tile_x_max_i,
-        const int kb0_start, const int kb0_stop, const int scale_channel, float (&sum)[nsum]) {
+        const int kb0_start, const int kb0_stop, const float * input_scale_ptr, float (&sum)[nsum]) {
     const block_mxfp6_e2m3_mmq * __restrict__ y_mx = reinterpret_cast<const block_mxfp6_e2m3_mmq *>(y);
     const tensor_mxfp6 * __restrict__ x_tensor = (const tensor_mxfp6 *) x;
-    float weight_scale = x_tensor->weight_scales ? x_tensor->weight_scales[scale_channel] : x_tensor->weight_scale;
-    float input_scale  = x_tensor->input_scales  ? x_tensor->input_scales[scale_channel]  : x_tensor->input_scale;
+    float weight_scale = x_tensor->weight_scale;
+    float input_scale  = *input_scale_ptr;
     weight_scale = weight_scale > 0.0f && isfinite(weight_scale) ? weight_scale : 1.0f;
     input_scale  = input_scale  > 0.0f && isfinite(input_scale) ? input_scale  : 1.0f;
 

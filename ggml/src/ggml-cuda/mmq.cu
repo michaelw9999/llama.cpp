@@ -252,8 +252,10 @@ void ggml_cuda_mul_mat_q(
     int64_t input_scale_ne = 0;
     if (use_native_fp6) {
         GGML_ASSERT(blackwell_mma_available(cc) && ggml_is_contiguous(src0) && !src0->view_src && ne00 % QK_MXFP6_E2M3 == 0);
-        input_scale = ggml_cuda_mxfp6_e2m3_scale_ptr(src0->src[1]);
-        input_scale_ne = input_scale ? ggml_nelements(src0->src[1]) : 1;
+        // Upstream carries activation scales on the matmul, not the weight tensor.
+        const ggml_tensor * scale = ggml_get_src_scale(dst, 1);
+        input_scale = scale ? (const float *) scale->data : nullptr;
+        input_scale_ne = scale ? ggml_nelements(scale) : 1;
         GGML_ASSERT(input_scale_ne == 1 || input_scale_ne == ne02);
         if (!input_scale) {
             input_scale = &((const tensor_mxfp6 *) src0_d)->input_scale;
@@ -346,11 +348,11 @@ void ggml_cuda_mul_mat_q(
 
         const mmq_args args = {
             src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d, dst->type,
-            src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
+            use_native_fp6 ? input_scale : src1_scale.ptr,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
-            ntj, J_best, fusion_device};
+            ntj, J_best, fusion_device, input_scale_ne > 1};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -441,11 +443,11 @@ void ggml_cuda_mul_mat_q(
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
         src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d, dst->type,
-        src1_scale.ptr,
+        use_native_fp6 ? input_scale : src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ntj, J_best, fusion_device};
+        ntj, J_best, fusion_device, input_scale_ne > 1};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }

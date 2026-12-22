@@ -753,7 +753,14 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             info.t.nb[0] = type_size;
             info.t.nb[1] = info.t.nb[0]*(info.t.ne[0]/blck_size);
             const int64_t interleave = ggml_get_type_traits(info.t.type)->blck_size_interleave;
-            const int64_t rows = interleave > 1 ? GGML_PAD(info.t.ne[1], interleave) : info.t.ne[1];
+            const uint64_t rows = interleave > 1 ? GGML_PAD(uint64_t(info.t.ne[1]), interleave) : info.t.ne[1];
+            // The logical element count above does not include tile padding or the MXFP6 header.
+            if (info.t.type == GGML_TYPE_MXFP6_E2M3 && info.t.nb[1] && info.t.ne[2] && info.t.ne[3] &&
+                    rows > (SIZE_MAX - 32)/info.t.nb[1]/info.t.ne[2]/info.t.ne[3]) {
+                GGML_LOG_ERROR("%s: padded MXFP6 tensor '%s' is too large\n", __func__, info.t.name);
+                ok = false;
+                break;
+            }
             info.t.nb[2] = info.t.nb[1]*rows;
             info.t.nb[3] = info.t.nb[2]*info.t.ne[2];
         }
