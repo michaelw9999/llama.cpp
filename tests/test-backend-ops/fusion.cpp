@@ -4953,6 +4953,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 2, rows, 256,
             false, 16, 8, false, false, true, false, { 1, 1 }));
     }
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_MXFP6_E2M3, GGML_GLU_OP_SWIGLU_CLAMP,
+        150, 6912, 288, false, 1, 1, false, false, true, true, {2, 3}, false, GGML_TYPE_BF16));
+    // Large, aligned projections exercise MMQ, not single-token MMVQ. K640 has a half-iteration tail.
+    for (int k : {256, 640}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_MXFP6_E2M3, GGML_GLU_OP_SWIGLU,
+            150, 6912, k, false, 1, 1, false, false, true, false, {2, 3}));
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_MXFP6_E2M3, GGML_GLU_OP_SWIGLU,
+            150, 2560, k, true, 16, 8, false, false, true, false, {1, 1}, true));
+    }
     for (int n : {1, 2, 65}) {
         test_cases.emplace_back(new test_mul_mat_fusion(
             GGML_TYPE_MXFP6_E2M3, GGML_GLU_OP_SWIGLU, n, 64, 256, false, 1, 1, false, false, true, false, {1, 1}));

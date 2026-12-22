@@ -45,14 +45,15 @@ def test_tensor_offset_no_uint64_wraparound(tmp_path):
         GGUFReader(p)
 
 
-def test_mxfp6_tiled_planes(tmp_path):
+@pytest.mark.parametrize('k', [32, 64, 96, 256, 288])
+def test_mxfp6_tiled_planes(tmp_path, k):
     path = tmp_path / 'mxfp6.gguf'
-    payload = bytes(32 + 2 * 2 * 832)
-    _write_gguf(path, 3, [64, 17, 2], dtype=50, payload=payload)
+    payload = bytes(32 + 2 * 2 * (k // 32) * 416)
+    _write_gguf(path, 3, [k, 17, 2], dtype=50, payload=payload)
     tensor = GGUFReader(path).tensors[0]
-    assert tensor.shape.tolist() == [64, 17, 2]
-    assert tensor.n_elements == 64 * 17 * 2
+    assert tensor.shape.tolist() == [k, 17, 2]
+    assert tensor.n_elements == k * 17 * 2
     assert tensor.n_bytes == len(payload) == tensor.data.size
-    _write_gguf(path, 3, [64, 17, 2], dtype=50, payload=payload[:-1])
+    _write_gguf(path, 3, [k, 17, 2], dtype=50, payload=payload[:-1])
     with pytest.raises(ValueError, match='exceeds file size'):
         GGUFReader(path)

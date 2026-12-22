@@ -365,7 +365,7 @@ class GGUFReader:
             block_size, type_size = GGML_QUANT_SIZES[ggml_type]
             n_bytes = n_elems * type_size // block_size
             if ggml_type == GGMLQuantizationType.MXFP6_E2M3:
-                # A single 32-byte header precedes 16-row x K64 tiles. Each expert
+                # A single 32-byte header precedes 16-row x K32 fragments. Each expert
                 # plane is padded independently, so a logical row is not a byte slice.
                 if not np_dims or np_dims[-1] % block_size:
                     raise ValueError(f'Tensor {tensor_name} has invalid MXFP6_E2M3 row width')

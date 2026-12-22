@@ -122,6 +122,10 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
                         up   *= scale_up;
                         gate *= scale_gate;
                     }
+                    if constexpr (type == GGML_TYPE_MXFP6_E2M3) {
+                        up   *= x_scale    ? *x_scale    : 1.0f;
+                        gate *= gate_scale ? *gate_scale : 1.0f;
+                    }
                     dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(ggml_cuda_op_glu_single(glu_op, gate, up, glu_limit));
                 } else {
                     float value = sum[(j0/tile_C::J + n)*tile_C::ne + l];
@@ -258,8 +262,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     if constexpr (type == GGML_TYPE_MXFP6_E2M3) {
 #ifdef BLACKWELL_MMA_AVAILABLE
-        static_assert(!has_fusion, "MXFP6 consumes prepacked 16-row tiles, not interleaved up and gate rows");
-        ggml_cuda_mmq_accumulate_mxfp6_e2m3<J, fallback>(x, offset_x, y, stride_row_x, ncols_y, tile_x_i_max,
+        ggml_cuda_mmq_accumulate_mxfp6_e2m3<J, fallback, has_fusion>(x, x_gate, offset_x, y, stride_row_x, ncols_y, tile_x_i_max,
                                                       kb0_start, kb0_stop, y_scale, sum);
 #else
         NO_DEVICE_CODE;

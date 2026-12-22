@@ -263,14 +263,22 @@ typedef struct {
     ggml_fp8_e4m3_t qs[QK_MXFP8_E4M3];
 } block_mxfp8_e4m3;
 static_assert(sizeof(block_mxfp8_e4m3) == sizeof(uint8_t) + sizeof(ggml_fp8_e4m3_t)*QK_MXFP8_E4M3, "wrong mxfp8_e4m3 block size/padding");
-#define QK_MXFP6 64
-#define QK_MXFP6_SUB 32
+#define QK_MXFP6 32
+#define QK_MXFP6_SUB QK_MXFP6
 #define QK_MXFP6_PACKED_BYTES 24
 #define MXFP6_TILE_ROWS 16
-#define MXFP6_TILE_FRAGS 2
 #define MXFP6_TILE_LANES 32
 #define MXFP6_TILE_PAYLOADS 3
-#define MXFP6_TILE_BYTES 832
+// OCP logical block: one E8M0 scale and 32 packed E2M3 codes.
+typedef struct {
+    uint8_t scale;
+    uint8_t packed[QK_MXFP6_PACKED_BYTES];
+} block_mxfp6_e2m3;
+static_assert(sizeof(block_mxfp6_e2m3) == 25, "wrong MXFP6 logical block size");
+
+// Type 50 interleaves 16 rows and pads the scale lanes. Two K32 fragments
+// are byte-identical to the original 832-byte K64 tile.
+#define MXFP6_TILE_BYTES 416
 #define MXFP6_ROW_BYTES (MXFP6_TILE_BYTES / MXFP6_TILE_ROWS)
 
 typedef struct GGML_ALIGN(16) {
@@ -278,9 +286,6 @@ typedef struct GGML_ALIGN(16) {
     uint8_t  scale[MXFP6_TILE_LANES];
 } tile_mxfp6_frag;
 
-typedef struct GGML_ALIGN(16) {
-    tile_mxfp6_frag frag[MXFP6_TILE_FRAGS];
-} tile_mxfp6;
 struct ggml_tensor;
 
 typedef struct {
@@ -297,8 +302,8 @@ typedef struct GGML_ALIGN(16) {
 } tensor_mxfp6;
 static_assert(sizeof(tensor_mxfp6) == 32, "wrong mxfp6 header size");
 #define MXFP6_HEADER_OFFSET sizeof(tensor_mxfp6)
-static_assert(sizeof(tile_mxfp6_frag) == MXFP6_TILE_BYTES / MXFP6_TILE_FRAGS, "wrong mxfp6 tile fragment size/padding");
-static_assert(sizeof(tile_mxfp6) == MXFP6_TILE_BYTES, "wrong mxfp6 tile size/padding");
+static_assert(sizeof(tile_mxfp6_frag) == MXFP6_TILE_BYTES, "wrong mxfp6 tile fragment size/padding");
+
 
 #define QK_NVFP4 64
 #define QK_NVFP4_SUB 16  // sub-block size for per-group scales

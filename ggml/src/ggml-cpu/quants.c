@@ -408,17 +408,8 @@ void ggml_vec_dot_mxfp6_e2m3_q8_0_generic(
     UNUSED(nrc);
 
     assert(n % QK_MXFP6 == 0);
-    static_assert(QK_MXFP6 == 2 * QK8_0, "QK_MXFP6 must contain two q8_0 blocks");
+    static_assert(QK_MXFP6 == QK8_0, "MXFP6 and q8_0 must share a scale group");
     static_assert(QK_MXFP6_SUB % 4 == 0, "MXFP6 fragment must contain groups of four 6-bit codes");
-
-    typedef struct {
-        uint8_t scale;
-        uint8_t packed[QK_MXFP6_PACKED_BYTES];
-    } mxfp6_k32_ref;
-    typedef struct {
-        mxfp6_k32_ref part[MXFP6_TILE_FRAGS];
-        uint8_t       pad[MXFP6_ROW_BYTES - MXFP6_TILE_FRAGS * sizeof(mxfp6_k32_ref)];
-    } mxfp6_row_ref;
 
     const block_q8_0    * GGML_RESTRICT y = vy;
     const int nb = n / QK_MXFP6;
@@ -431,39 +422,32 @@ void ggml_vec_dot_mxfp6_e2m3_q8_0_generic(
         const int row_in_tile = row & (MXFP6_TILE_ROWS - 1);
         const size_t row_size = (size_t) nb * MXFP6_ROW_BYTES;
         const char * tile_group = (const char *) vx - row_in_tile * row_size;
-        const tile_mxfp6 * GGML_RESTRICT tiles = (const tile_mxfp6 *) tile_group;
+        const tile_mxfp6_frag * GGML_RESTRICT tiles = (const tile_mxfp6_frag *) tile_group;
 
         for (int ib = 0; ib < nb; ++ib) {
-            const tile_mxfp6 * tile = &tiles[ib];
-            for (int part = 0; part < MXFP6_TILE_FRAGS; ++part) {
-                const tile_mxfp6_frag * xf = &tile->frag[part];
-                const block_q8_0 * GGML_RESTRICT yb = &y[ib * MXFP6_TILE_FRAGS + part];
-                const int8_t * GGML_RESTRICT py = yb->qs;
-
-                const int scale_lane = ((row_in_tile & 7) * 4) + (row_in_tile >> 3);
-                int sumi0 = 0;
-                int sumi1 = 0;
-                int sumi2 = 0;
-                int sumi3 = 0;
-
-                for (int pack = 0; pack < QK_MXFP6_SUB / 4; ++pack, py += 4) {
-                    const int lane = ((row_in_tile & 7) * 4) + (pack & 3);
-                    const uint32_t v0 = xf->lane[lane][0];
-                    const uint32_t v1 = xf->lane[lane][1];
-                    const uint32_t v2 = xf->lane[lane][2];
-                    const uint32_t packed = (row_in_tile & 8) ?
-                        ((pack & 4) ? (v2 >> 8) : ((v0 >> 24) | (v1 << 8))) :
-                        ((pack & 4) ? ((v1 >> 16) | (v2 << 16)) : v0);
-
-                    sumi0 += (int) kvalues_mxfp6_e2m3[(packed >>  0) & 0x3F] * (int) py[0];
-                    sumi1 += (int) kvalues_mxfp6_e2m3[(packed >>  6) & 0x3F] * (int) py[1];
-                    sumi2 += (int) kvalues_mxfp6_e2m3[(packed >> 12) & 0x3F] * (int) py[2];
-                    sumi3 += (int) kvalues_mxfp6_e2m3[(packed >> 18) & 0x3F] * (int) py[3];
-                }
-
-                const float d = GGML_CPU_FP16_TO_FP32(yb->d) * GGML_CPU_E8M0_TO_FP32_HALF(xf->scale[scale_lane]) * 0.25f;
-                sumf += d * (float) (sumi0 + sumi1 + sumi2 + sumi3);
+            const tile_mxfp6_frag * xf = &tiles[ib];
+            const block_q8_0 * GGML_RESTRICT yb = &y[ib];
+            const int8_t * GGML_RESTRICT py = yb->qs;
+            const int scale_lane = ((row_in_tile & 7) * 4) + (row_in_tile >> 3);
+            int sumi0 = 0;
+            int sumi1 = 0;
+            int sumi2 = 0;
+            int sumi3 = 0;
+            for (int pack = 0; pack < QK_MXFP6_SUB / 4; ++pack, py += 4) {
+                const int lane = ((row_in_tile & 7) * 4) + (pack & 3);
+                const uint32_t v0 = xf->lane[lane][0];
+                const uint32_t v1 = xf->lane[lane][1];
+                const uint32_t v2 = xf->lane[lane][2];
+                const uint32_t packed = (row_in_tile & 8) ?
+                    ((pack & 4) ? (v2 >> 8) : ((v0 >> 24) | (v1 << 8))) :
+                    ((pack & 4) ? ((v1 >> 16) | (v2 << 16)) : v0);
+                sumi0 += (int) kvalues_mxfp6_e2m3[(packed >>  0) & 0x3F] * (int) py[0];
+                sumi1 += (int) kvalues_mxfp6_e2m3[(packed >>  6) & 0x3F] * (int) py[1];
+                sumi2 += (int) kvalues_mxfp6_e2m3[(packed >> 12) & 0x3F] * (int) py[2];
+                sumi3 += (int) kvalues_mxfp6_e2m3[(packed >> 18) & 0x3F] * (int) py[3];
             }
+            const float d = GGML_CPU_FP16_TO_FP32(yb->d) * GGML_E8M0_TO_FP32(xf->scale[scale_lane]) * 0.125f;
+            sumf += d * (float) (sumi0 + sumi1 + sumi2 + sumi3);
         }
 
         const float tensor_scale = tensor != NULL ? tensor->weight_scale : 1.0f;
@@ -471,32 +455,26 @@ void ggml_vec_dot_mxfp6_e2m3_q8_0_generic(
         return;
     }
 
-    const mxfp6_row_ref * GGML_RESTRICT x = vx;
+    const block_mxfp6_e2m3 * GGML_RESTRICT x = vx;
     for (int ib = 0; ib < nb; ++ib) {
-        for (int part = 0; part < MXFP6_TILE_FRAGS; ++part) {
-            const uint8_t * GGML_RESTRICT px = x[ib].part[part].packed;
-            const block_q8_0 * GGML_RESTRICT yb = &y[ib * MXFP6_TILE_FRAGS + part];
-            const int8_t * GGML_RESTRICT py = yb->qs;
-
-            int sumi0 = 0;
-            int sumi1 = 0;
-            int sumi2 = 0;
-            int sumi3 = 0;
-
-            for (int group = 0; group < QK_MXFP6_SUB / 4; ++group, px += 3, py += 4) {
-                const uint32_t packed = ((uint32_t) px[0] <<  0) |
-                                        ((uint32_t) px[1] <<  8) |
-                                        ((uint32_t) px[2] << 16);
-
-                sumi0 += (int) kvalues_mxfp6_e2m3[(packed >>  0) & 0x3F] * (int) py[0];
-                sumi1 += (int) kvalues_mxfp6_e2m3[(packed >>  6) & 0x3F] * (int) py[1];
-                sumi2 += (int) kvalues_mxfp6_e2m3[(packed >> 12) & 0x3F] * (int) py[2];
-                sumi3 += (int) kvalues_mxfp6_e2m3[(packed >> 18) & 0x3F] * (int) py[3];
-            }
-
-            const float d = GGML_CPU_FP16_TO_FP32(yb->d) * GGML_CPU_E8M0_TO_FP32_HALF(x[ib].part[part].scale) * 0.25f;
-            sumf += d * (float) (sumi0 + sumi1 + sumi2 + sumi3);
+        const uint8_t * GGML_RESTRICT px = x[ib].packed;
+        const block_q8_0 * GGML_RESTRICT yb = &y[ib];
+        const int8_t * GGML_RESTRICT py = yb->qs;
+        int sumi0 = 0;
+        int sumi1 = 0;
+        int sumi2 = 0;
+        int sumi3 = 0;
+        for (int group = 0; group < QK_MXFP6_SUB / 4; ++group, px += 3, py += 4) {
+            const uint32_t packed = ((uint32_t) px[0] <<  0) |
+                                    ((uint32_t) px[1] <<  8) |
+                                    ((uint32_t) px[2] << 16);
+            sumi0 += (int) kvalues_mxfp6_e2m3[(packed >>  0) & 0x3F] * (int) py[0];
+            sumi1 += (int) kvalues_mxfp6_e2m3[(packed >>  6) & 0x3F] * (int) py[1];
+            sumi2 += (int) kvalues_mxfp6_e2m3[(packed >> 12) & 0x3F] * (int) py[2];
+            sumi3 += (int) kvalues_mxfp6_e2m3[(packed >> 18) & 0x3F] * (int) py[3];
         }
+        const float d = GGML_CPU_FP16_TO_FP32(yb->d) * GGML_E8M0_TO_FP32(x[ib].scale) * 0.125f;
+        sumf += d * (float) (sumi0 + sumi1 + sumi2 + sumi3);
     }
 
     const float tensor_scale = tensor != NULL ? tensor->weight_scale : 1.0f;

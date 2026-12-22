@@ -112,7 +112,7 @@ struct ggml_cuda_type_traits<GGML_TYPE_MXFP6_E2M3> {
     static constexpr int qk = QK_MXFP6_E2M3;
     static constexpr int qr = QR_MXFP6_E2M3;
     static constexpr int qi = QI_MXFP6_E2M3;
-    static constexpr int bs = MXFP6_ROW_BYTES / MXFP6_TILE_FRAGS;
+    static constexpr int bs = MXFP6_ROW_BYTES;
 };
 
 template<>

@@ -1071,11 +1071,11 @@ static __device__ __forceinline__ void ggml_cuda_mmq_load_mxfp6_e2m3_tileB(
     scale = __shfl_sync(0xFFFFFFFFu, sc, lane & ~3);
 }
 
-template <int J, bool fallback, int k_blocks>
+template <int J, bool fallback, bool has_fusion, int k_blocks>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_mxfp6_e2m3(
-        const tile_mxfp6_frag * __restrict__ x_blocks, const int stride_row_x,
+        const tile_mxfp6_frag * __restrict__ x_blocks, const tile_mxfp6_frag * __restrict__ gate_blocks, const int stride_row_x,
         const block_mxfp6_e2m3_mmq * __restrict__ y, const int ncols_y,
-        float * __restrict__ sum, const int i_max, const float weight_scale) {
+        float * __restrict__ sum, const int i_max, const float weight_scale, const float gate_scale) {
     static_assert(k_blocks >= 1 && k_blocks <= 3, "MXFP6 MMQ path consumes one to three adjacent blocks");
 
     typedef tile<8,  8, int>   tile_B;
@@ -1115,22 +1115,22 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_mxfp6_e2m3(
 
 #pragma unroll
                 for (int g = 0; g < k_blocks; ++g) {
-                    mma_block_scaled_mxfp6_e2m3<fallback>(C, x_blocks + g, stride_row_x, row_base, 0, i_max, B[g], scaleB[g]);
+                    mma_block_scaled_mxfp6_e2m3<fallback, has_fusion>(C, x_blocks, gate_blocks, stride_row_x, row_base, g, i_max, B[g], scaleB[g]);
                 }
 
                 float * __restrict__ sum_n = sum + (sum_j + n) * tile_C::ne;
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    sum_n[l] += weight_scale * C.x[l];
+                    sum_n[l] += (has_fusion && l >= tile_C::ne/2 ? gate_scale : weight_scale) * C.x[l];
                 }
             }
         }
     }
 }
 
-template <int J, bool fallback, int nsum>
+template <int J, bool fallback, bool has_fusion, int nsum>
 static __device__ __forceinline__ void ggml_cuda_mmq_accumulate_mxfp6_e2m3(
-        const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
+        const char * __restrict__ x, const char * __restrict__ gate, const int offset_x, const int * __restrict__ y,
         const int stride_row_x, const int ncols_y, const int tile_x_max_i,
         const int kb0_start, const int kb0_stop, const float * input_scale_ptr, float (&sum)[nsum]) {
     const block_mxfp6_e2m3_mmq * __restrict__ y_mx = reinterpret_cast<const block_mxfp6_e2m3_mmq *>(y);
@@ -1143,20 +1143,34 @@ static __device__ __forceinline__ void ggml_cuda_mmq_accumulate_mxfp6_e2m3(
     const tile_mxfp6_frag * __restrict__ x_blocks =
         (const tile_mxfp6_frag *) ((const char *) x_tensor + MXFP6_HEADER_OFFSET) + offset_x;
 
-    int k_block = kb0_start;
-    for (; k_block + 3 - 1 < kb0_stop; k_block += 3) {
-        ggml_cuda_mmq_vec_dot_mxfp6_e2m3<J, fallback, 3>(
-            x_blocks + k_block, stride_row_x, y_mx + ncols_y*k_block,
-            ncols_y, sum, tile_x_max_i, weight_scale);
+    const tile_mxfp6_frag * gate_blocks = nullptr;
+    float gate_scale = 1.0f;
+    if constexpr (has_fusion) {
+        gate_blocks = (const tile_mxfp6_frag *) (gate + MXFP6_HEADER_OFFSET) + offset_x;
+        const float scale = ((const tensor_mxfp6 *) gate)->weight_scale;
+        gate_scale = scale > 0.0f && isfinite(scale) ? scale : 1.0f;
     }
-    if (k_block + 1 < kb0_stop) {
-        ggml_cuda_mmq_vec_dot_mxfp6_e2m3<J, fallback, 2>(
-            x_blocks + k_block, stride_row_x, y_mx + ncols_y*k_block,
-            ncols_y, sum, tile_x_max_i, weight_scale);
-    } else if (k_block < kb0_stop) {
-        ggml_cuda_mmq_vec_dot_mxfp6_e2m3<J, fallback, 1>(
-            x_blocks + k_block, stride_row_x, y_mx + ncols_y*k_block,
-            ncols_y, sum, tile_x_max_i, weight_scale);
+
+    // One K256 scheduling unit holds eight independently scaled K32 operands.
+    static_assert(MMQ_ITER_K == 8 * QK_MXFP6_E2M3, "MXFP6 requires eight K32 groups per iteration");
+    const auto dot = [&](auto count, int k) {
+        ggml_cuda_mmq_vec_dot_mxfp6_e2m3<J, fallback, has_fusion, decltype(count)::value>(
+            x_blocks + k, has_fusion ? gate_blocks + k : nullptr, stride_row_x, y_mx + ncols_y*k,
+            ncols_y, sum, tile_x_max_i, weight_scale, gate_scale);
+    };
+    int k = kb0_start;
+    for (; k + 8 <= kb0_stop; k += 8) {
+        dot(std::integral_constant<int, 3>{}, k);
+        dot(std::integral_constant<int, 3>{}, k + 3);
+        dot(std::integral_constant<int, 2>{}, k + 6);
+    }
+    for (; k + 3 <= kb0_stop; k += 3) {
+        dot(std::integral_constant<int, 3>{}, k);
+    }
+    if (k + 1 < kb0_stop) {
+        dot(std::integral_constant<int, 2>{}, k);
+    } else if (k < kb0_stop) {
+        dot(std::integral_constant<int, 1>{}, k);
     }
 
     if (input_scale != 1.0f) {

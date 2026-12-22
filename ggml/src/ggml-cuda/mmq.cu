@@ -194,9 +194,9 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mm_fusion_args_device fusion_device = {};
     if (fusion) {
         GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias);
-        // NVFP4 weight scales (only applied for NVFP4): one value per tensor, or one per expert with ids.
+        // NVFP4 and fused MXFP6 weight scales: one value per tensor, or one per expert with ids.
         for (const ggml_tensor * scale : { fusion->x_scale, fusion->gate_scale }) {
-            GGML_ASSERT(!scale || (src0->type == GGML_TYPE_NVFP4 && scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
+            GGML_ASSERT(!scale || ((src0->type == GGML_TYPE_NVFP4 || (gate && src0->type == GGML_TYPE_MXFP6_E2M3)) && scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
                 ggml_nelements(scale) == (ids ? src0->ne[2] : 1)));
         }
         if (gate) {
@@ -253,7 +253,7 @@ void ggml_cuda_mul_mat_q(
     if (use_native_fp6) {
         GGML_ASSERT(blackwell_mma_available(cc) && ggml_is_contiguous(src0) && !src0->view_src && ne00 % QK_MXFP6_E2M3 == 0);
         // Upstream carries activation scales on the matmul, not the weight tensor.
-        const ggml_tensor * scale = ggml_get_src_scale(dst, 1);
+        const ggml_tensor * scale = gate ? fusion->input_scale : ggml_get_src_scale(dst, 1);
         input_scale = scale ? (const float *) scale->data : nullptr;
         input_scale_ne = scale ? ggml_nelements(scale) : 1;
         GGML_ASSERT(input_scale_ne == 1 || input_scale_ne == ne02);

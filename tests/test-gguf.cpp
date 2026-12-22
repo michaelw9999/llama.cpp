@@ -125,7 +125,7 @@ typedef std::pair<enum ggml_type, std::array<int64_t, GGML_MAX_DIMS>> tensor_con
 // Handcrafted files use the wire layout, independently of ggml_nbytes().
 static size_t handcrafted_tensor_bytes(ggml_type type, const std::array<int64_t, GGML_MAX_DIMS> & shape, int64_t ne) {
     if (type == GGML_TYPE_MXFP6_E2M3 && ne != 0) {
-        return 32 + 832*(shape[0]/64)*((shape[1] + 15)/16)*shape[2]*shape[3];
+        return 32 + 416*(shape[0]/32)*((shape[1] + 15)/16)*shape[2]*shape[3];
     }
     return ggml_row_size(type, ne);
 }

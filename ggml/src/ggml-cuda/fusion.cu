@@ -26,12 +26,12 @@
 #include <initializer_list>
 #include <unordered_map>
 
-// the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
+// the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq), MXFP6 (mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
     return s && s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) &&
         ggml_nelements(s) == (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[0]->ne[2] : 1) &&
-        (mm->src[0]->type == GGML_TYPE_NVFP4 || mm->src[0]->type == GGML_TYPE_F8_E4M3);
+        (mm->src[0]->type == GGML_TYPE_NVFP4 || mm->src[0]->type == GGML_TYPE_MXFP6_E2M3 || mm->src[0]->type == GGML_TYPE_F8_E4M3);
 }
 
 static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
@@ -55,6 +55,9 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     }
 
     if (ggml_get_src_scale(ffn_up, 0) || ggml_get_src_scale(ffn_gate, 0)) {
+        if (ffn_up->src[0]->type == GGML_TYPE_MXFP6_E2M3 && has_bias) {
+            return false;
+        }
         if (!ggml_cuda_mm_weight_scale_fusable(ffn_up) || !ggml_cuda_mm_weight_scale_fusable(ffn_gate)) {
             return false;
         }
@@ -272,6 +275,11 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 
     // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
     const int cc = ggml_cuda_info().devices[device].cc;
+    if (x_up->type == GGML_TYPE_MXFP6_E2M3) {
+        // Both halves consume the same quantized activation. Keep different scale operands separate.
+        return blackwell_mma_available(cc) && !x_up->view_src && !gate->src[0]->view_src &&
+               ggml_is_contiguous(x_up) && ggml_get_src_scale(up, 1) == ggml_get_src_scale(gate, 1);
+    }
     return x_up->type == GGML_TYPE_MXFP8_E4M3 ? blackwell_mma_available(cc) : turing_mma_available(cc);
 }
 
@@ -2562,7 +2570,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            if (!(src0->type == GGML_TYPE_MXFP6_E2M3 && ggml_get_src_scale(up, 0)) && ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
@@ -2585,6 +2593,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
 
+                fusion_data.input_scale = ggml_get_src_scale(up, 1);
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;

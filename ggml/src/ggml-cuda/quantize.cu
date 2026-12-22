@@ -602,17 +602,10 @@ static __device__ __forceinline__ uint8_t mxfp6_e2m3_scale_code_from_amax(float 
         return 127;
     }
 
-    const float scaled = amax * (1.0f / 7.5f);
-    const uint32_t bits = __float_as_uint(scaled);
-    const int exp_bits = int((bits >> 23) & 0xff);
-    int code = 0;
-    if (exp_bits != 0) {
-        const int exp = exp_bits - 127;
-        const int mantissa = int(bits & 0x007fffff);
-        code = exp + (mantissa != 0) + 127;
-    }
-    code = max(0, min(254, code));
-    return (uint8_t) code;
+    // Compare the significand directly: division can round across the E2M3 threshold.
+    const uint32_t bits = __float_as_uint(amax);
+    const int exponent = int(bits >> 23);
+    return (uint8_t) max(0, exponent - 2 + int((bits & 0x7fffffu) > 0x700000u));
 }
 
 static __device__ __forceinline__ uint8_t mxfp6_e2m3_quant(float x, float inv_scale) {
@@ -700,9 +693,9 @@ static __global__ void quantize_mmq_mxfp6_e2m3(const src_t * __restrict__ x,
     const float val = isfinite(loaded) ? loaded : 0.0f;
 
     const float amax = warp_reduce_max<QK_MXFP6_E2M3>(fabsf(val));
-    const uint8_t scale_code = mxfp6_e2m3_scale_code_from_amax(amax);
-    const float scale = ggml_cuda_e8m0_to_fp32(scale_code);
-    const float inv_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
+    const bool invalid = __any_sync(0xffffffffu, !isfinite(loaded));
+    const uint8_t scale_code = invalid ? 0xff : mxfp6_e2m3_scale_code_from_amax(amax);
+    const float inv_scale = invalid ? 0.0f : ggml_cuda_e8m0_to_fp32(254 - scale_code);
     const uint32_t code = (uint32_t) mxfp6_e2m3_quant(val, inv_scale);
 
     if (lane == 0) {

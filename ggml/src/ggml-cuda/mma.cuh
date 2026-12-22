@@ -1306,10 +1306,11 @@ namespace ggml_cuda_mma {
 #endif // BLACKWELL_MMA_AVAILABLE
     }
 
-    template <bool need_check>
+    template <bool need_check, bool has_fusion>
     static __device__ __forceinline__ void mma_block_scaled_mxfp6_e2m3(
             tile<16, 8, float> & D,
-            const tile_mxfp6_frag * __restrict__ A, int blocks_per_row, int row_base, int frag_abs, int row_max,
+            const tile_mxfp6_frag * __restrict__ A, const tile_mxfp6_frag * __restrict__ gate,
+            int blocks_per_row, int row_base, int frag_abs, int row_max,
             const tile<8, 8, int> & B, uint32_t b_scale) {
 #ifdef BLACKWELL_MMA_AVAILABLE
         const int lane = int(threadIdx.x) & 31;
@@ -1319,7 +1320,19 @@ namespace ggml_cuda_mma {
         uint32_t A3;
         uint32_t a_scale;
 
-        if constexpr (!need_check) {
+        if constexpr (has_fusion) {
+            // A hardware tile has eight up rows followed by the matching eight gate rows.
+            // Select the same half of both physical 16-row fragments, including its E8M0 byte.
+            const int idx = (row_base / 32) * blocks_per_row + frag_abs;
+            const int row = ((row_base / 2) & 8) + (lane >> 2);
+            const int pack = lane & 3;
+            A0 = ggml_cuda_mxfp6_e2m3_frag_codes_to_lanes(A[idx],    row, pack);
+            A1 = ggml_cuda_mxfp6_e2m3_frag_codes_to_lanes(gate[idx], row, pack);
+            A2 = ggml_cuda_mxfp6_e2m3_frag_codes_to_lanes(A[idx],    row, pack + 4);
+            A3 = ggml_cuda_mxfp6_e2m3_frag_codes_to_lanes(gate[idx], row, pack + 4);
+            const int scale_lane = (lane & ~3) + (row >> 3);
+            a_scale = (pack == 1 ? gate[idx] : A[idx]).scale[scale_lane];
+        } else if constexpr (!need_check) {
             GGML_UNUSED(row_max);
             const tile_mxfp6_frag & frag = A[(row_base >> 4) * blocks_per_row + frag_abs];
             const uint32_t w0 = frag.lane[lane][0];
@@ -1378,7 +1391,7 @@ namespace ggml_cuda_mma {
             : "r"(A0), "r"(A1), "r"(A2), "r"(A3),
               "r"(Bxi[0]), "r"(Bxi[1]), "r"(a_scale), "r"(b_scale));
 #else
-        GGML_UNUSED_VARS(D, A, blocks_per_row, row_base, frag_abs, row_max, B, b_scale);
+        GGML_UNUSED_VARS(D, A, gate, blocks_per_row, row_base, frag_abs, row_max, B, b_scale);
 #endif // BLACKWELL_MMA_AVAILABLE
     }
 

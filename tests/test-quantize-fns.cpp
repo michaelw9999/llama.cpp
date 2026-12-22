@@ -305,6 +305,33 @@ static int test_f8_e4m3(bool verbose) {
 
 static int test_mxfp6_e2m3_tiles() {
     constexpr auto type = GGML_TYPE_MXFP6_E2M3;
+    const auto * traits = ggml_get_type_traits(type);
+    if (type != 50 || traits->blck_size != 32 || traits->type_size != 26 || traits->blck_size_interleave != 16) {
+        return 1;
+    }
+    // The compact CPU codec has no scale-lane padding. Adjacent groups must not share a scale.
+    float src[96] = { 7.5f, 0.1875f, 0.3125f, -0.1875f };
+    src[32] = std::nextafter(7.5f, 8.0f);
+    src[64] = 0.75f;
+    uint8_t raw[3*25 + 1] = {};
+    raw[75] = 0xa5;
+    traits->from_float_ref(src, raw, 96);
+    float decoded[96];
+    traits->to_float(raw, decoded, 96);
+    if (raw[0] != 127 || raw[25] != 128 || raw[50] != 124 || raw[75] != 0xa5 ||
+            decoded[0] != 7.5f || decoded[1] != 0.25f || decoded[2] != 0.25f || decoded[3] != -0.25f ||
+            decoded[32] != 7.5f || decoded[64] != 0.75f) {
+        return 1;
+    }
+    for (float invalid : { INFINITY, -INFINITY, NAN }) {
+        src[63] = invalid;
+        traits->from_float_ref(src, raw, 96);
+        traits->to_float(raw, decoded, 96);
+        if (raw[25] != 0xff || decoded[0] != 7.5f || decoded[64] != 0.75f ||
+                !std::all_of(decoded + 32, decoded + 64, [](float v) { return std::isnan(v); })) {
+            return 1;
+        }
+    }
     constexpr size_t header = 32;
     constexpr size_t tile = 832;
     // 17 rows occupy two 16-row tiles. Check the last scale byte of the last fragment.

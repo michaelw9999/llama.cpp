@@ -10,11 +10,9 @@
 #define GGML_HD __host__ __device__
 #endif // GGML_HD
 
-static_assert(sizeof(tile_mxfp6_frag) == MXFP6_TILE_BYTES / MXFP6_TILE_FRAGS, "unexpected MXFP6 fragment size");
-static_assert(sizeof(tile_mxfp6) == MXFP6_TILE_BYTES, "unexpected MXFP6 tile size");
+static_assert(sizeof(tile_mxfp6_frag) == MXFP6_TILE_BYTES, "unexpected MXFP6 fragment size");
 static_assert(sizeof(tensor_mxfp6) == 32, "unexpected MXFP6 tensor header size");
 static_assert(alignof(tile_mxfp6_frag) == 16, "MXFP6 fragment must be 16B aligned");
-static_assert(alignof(tile_mxfp6) == 16, "MXFP6 tile must be 16B aligned");
 static_assert(alignof(tensor_mxfp6) == 16, "MXFP6 tensor header must be 16B aligned");
 
 static inline GGML_HD int64_t ggml_cuda_mxfp6_e2m3_frags_per_row(int64_t ne0) {

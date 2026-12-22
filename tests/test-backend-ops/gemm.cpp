@@ -1278,6 +1278,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, type_b, 8, 3, true, 128, n, 640, 0, true, true));
         }
     }
+    for (int k : {32, 96, 288}) {
+        for (int n : {1, 65}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 128, n, k, {1, 1}, {1, 1}));
+        }
+    }
     // Partial 16-row tiles, matrix-vector and matrix-matrix paths, and expert planes.
     for (int n : {1, 2, 65}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 17, n, 256, {1, 1}, {1, 1}));
