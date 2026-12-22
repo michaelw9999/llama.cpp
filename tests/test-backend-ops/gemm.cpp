@@ -1203,6 +1203,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int gran : {1, 3}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 8, 3, true, 128, 65, 640, 0, false, gran == 1, gran));
     }
+    // Full tiles hit the direct FP8 activation path and the multi-column kernels.
+    for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (int n : {1, 2, 65}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, type_b, 128, n, 640, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, type_b, 8, 3, true, 128, n, 640, 0, true, true));
+        }
+    }
     // Partial 16-row tiles, matrix-vector and matrix-matrix paths, and expert planes.
     for (int n : {1, 2, 65}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 17, n, 256, {1, 1}, {1, 1}));
