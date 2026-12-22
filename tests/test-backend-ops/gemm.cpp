@@ -1186,6 +1186,20 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 64, 1, 256, {1, 1}, {2, 2}));
+    for (int64_t m : {17, 64, 127, 128, 129}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, m, 2, 256, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 17, 2, 256, {2, 2}, {2, 2}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_BF16, 257, 1, 512, {2, 1}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_BF16, 257, 2, 512, {2, 1}, {2, 1}));
+    for (int64_t k : {32, 224, 288, 640}) {
+        for (int64_t n : {1, 2, 4, 65}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32,  17, n, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_BF16, 17, n, k, {1, 1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 257, 65, 640, {2, 1}, {2, 1}));
 
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
@@ -1839,6 +1853,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // odd k with few tokens, e.g. lora_b of a rank 1 LoRA on expert weights
     for (int n : {1, 2}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 32, n, 1));
+    }
+    for (ggml_type type_b : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8_E4M3, type_b, 8, 3, false,  17, 1, 256));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8_E4M3, type_b, 8, 3, true,  256, 4, 512));
+        for (int64_t k : {32, 288, 640}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8_E4M3, type_b, 8, 3, false, 17,  1, k));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8_E4M3, type_b, 8, 3, true,  65,  4, k));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8_E4M3, type_b, 8, 3, false, 65, 65, k));
+        }
     }
 
     // gpt-oss issue with Vulkan mmq_id

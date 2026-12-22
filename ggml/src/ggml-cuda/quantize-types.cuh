@@ -93,6 +93,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_MXFP4> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_MXFP8_E4M3> {
+    static constexpr int qk = QK_MXFP8_E4M3;
+    static constexpr int qr = QR_MXFP8_E4M3;
+    static constexpr int qi = QI_MXFP8_E4M3;
+    static constexpr int bs = sizeof(block_mxfp8_e4m3);
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_NVFP4> {
     static constexpr int qk = QK_NVFP4;
     static constexpr int qr = QR_NVFP4;
@@ -247,6 +255,12 @@ struct block_fp4_mmq {
     int8_t   qs[QK_FP4_MMQ / 2];
 };
 
+struct block_mxfp8_mmq {
+    uint32_t d4[4];
+    uint8_t  qs[4 * QK8_1];
+};
+
 static_assert(sizeof(block_q8_1_mmq) == QK8_1_MMQ + 4*sizeof(half2), "Unexpected block_q8_1_mmq size");
 static_assert(sizeof(block_q8_1_mmq) == 4*sizeof(block_q8_1),      "Unexpected block_q8_1_mmq size");
 static_assert(sizeof(block_fp4_mmq)  == sizeof(block_q8_1_mmq),    "Unexpected block_fp4_mmq size");
+static_assert(sizeof(block_mxfp8_mmq) == sizeof(block_q8_1_mmq),   "Unexpected block_mxfp8_mmq size");

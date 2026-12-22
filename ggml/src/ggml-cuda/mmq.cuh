@@ -246,8 +246,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
 
     extern __shared__ int data_mul_mat_q[];
+    constexpr int nterms = type == GGML_TYPE_MXFP8_E4M3 ? 2 : 1;
     int * tile_y = data_mul_mat_q + J;
-    int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+    int * tile_x = tile_y + GGML_PAD(nterms*J*MMQ_TILE_Y_K, nwarps*warp_size);
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
     // FP4 tile stores 8 blocks. src1 above Q4 uses the generic
@@ -266,38 +267,44 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+#ifdef BLACKWELL_MMA_AVAILABLE
+        if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
+            ggml_cuda_mmq_load_tiles_mxfp8<type, J, fallback, has_fusion>(
+                x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x, min(blocks_per_iter, kb0_stop - kb0));
+        } else
+#endif // BLACKWELL_MMA_AVAILABLE
         {
-            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
-#pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
-            }
+            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
         }
-
-        __syncthreads();
-
-        vec_dot(tile_x, tile_y, sum, 0);
-
-        __syncthreads();
-
-        {
-            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
 #pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+        for (int half = 0; half < 2; ++half) {
+#pragma unroll
+            for (int term = 0; term < nterms; ++term) {
+                const int * by0 = y + ncols_y * (((kb0 * qk / ne_block) + half) * nterms + term) * sz;
+                if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
+                    constexpr int n4 = J * MMQ_TILE_Y_K / 4;
+                    int4 * tile_y4 = (int4 *) (tile_y + term * J * MMQ_TILE_Y_K);
+                    const int4 * by4 = (const int4 *) by0;
+#pragma unroll
+                    for (int l0 = 0; l0 < n4; l0 += nwarps * warp_size) {
+                        const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                        if (l < n4) {
+                            tile_y4[l] = by4[l];
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                        const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
-                tile_y[l] = by0[l];
+                        tile_y[l] = by0[l];
+                    }
+                }
             }
+            __syncthreads();
+            vec_dot(tile_x, tile_y, sum, half * MMQ_TILE_NE_K);
+            __syncthreads();
         }
-
-        __syncthreads();
-
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
-
-        __syncthreads();
     }
 
     if (fixup) {
