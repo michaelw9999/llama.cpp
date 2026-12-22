@@ -87,7 +87,8 @@ struct test_mul_mat : public test_case {
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
-        if (type_a == GGML_TYPE_MXFP6_E2M3 && backend_has_feature(backend, "BLACKWELL_NATIVE_MXFP6")) {
+        if (type_a == GGML_TYPE_MXFP6_E2M3 && backend_has_feature(backend, "BLACKWELL_NATIVE_MXFP6") &&
+                (n <= 8 || !backend_has_feature(backend, "MXFP6_TWO_TERM"))) {
             return 2e-2;
         }
         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
@@ -529,7 +530,8 @@ struct test_mul_mat_id : public test_case {
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
-        if (type_a == GGML_TYPE_MXFP6_E2M3 && backend_has_feature(backend, "BLACKWELL_NATIVE_MXFP6")) {
+        if (type_a == GGML_TYPE_MXFP6_E2M3 && backend_has_feature(backend, "BLACKWELL_NATIVE_MXFP6") &&
+                (n <= 8 || !backend_has_feature(backend, "MXFP6_TWO_TERM"))) {
             return 2e-2;
         }
         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
@@ -1304,6 +1306,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
     // Aligned K256 packets across many iterations, a partial column tile and an odd K32 tail.
     for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, type_b, 128, 128, 14336, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, type_b, 257, 127,  4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, type_b, 128, 128,  4128, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, type_b, 128, 128, 14336, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, type_b, 257, 127,  4096, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, type_b, 128, 128,  4128, {1, 1}, {1, 1}));
@@ -2271,12 +2276,15 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 4096, 2048, 4096));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 8192, 2048, 8192));
 
-    // Two-term MXFP8 prefill: different tile widths, a partial K tile and an expansion projection.
-    for (int n : {64, 128, 256}) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 4096, n, 4096, {1, 1}, {1, 1}));
+    // Two-term MXFP8 activations: aligned packets, odd K32 tails and both FFN projections.
+    for (ggml_type type : {GGML_TYPE_MXFP6_E2M3, GGML_TYPE_MXFP8_E4M3}) {
+        for (int n : {64, 128, 256}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 4096, n, 4096, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 4096, 128, 4128, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 14336, 512, 4096, {1, 1}, {1, 1}));
     }
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 4096, 128, 4128, {1, 1}, {1, 1}));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 14336, 512, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 4096, 512, 14336, {1, 1}, {1, 1}));
 
     for (int bs : {1, 2, 3, 4, 5, 8, 512}) {
         for (ggml_type type_a : all_types) {

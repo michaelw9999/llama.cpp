@@ -3,3 +3,5 @@
 #include "../mmq.cuh"
 
 DECL_MMQ_CASE(GGML_TYPE_MXFP6_E2M3);
+
+template void mul_mat_q_case<GGML_TYPE_MXFP6_E2M3, GGML_PREC_UNDEFINED>(ggml_backend_cuda_context &, const mmq_args &, cudaStream_t);

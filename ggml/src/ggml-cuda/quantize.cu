@@ -721,11 +721,12 @@ static __device__ __forceinline__ uint8_t mxfp8_e8m0_from_amax(const float amax)
 }
 #endif // BLACKWELL_MMA_AVAILABLE
 
-template <typename src_t, bool scatter>
+template <typename src_t, bool scatter, bool scaled = false>
 static __global__ void quantize_mmq_mxfp8(
         const src_t * x_ptr, const int32_t * ids_ptr, void * vy_ptr,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used) {
+        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used,
+        const float * input_scale, const int64_t input_scale_ne, const int32_t * ids_expert) {
 #ifdef BLACKWELL_MMA_AVAILABLE
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= ne0) {
@@ -739,17 +740,19 @@ static __global__ void quantize_mmq_mxfp8(
     void          * GGML_CUDA_RESTRICT vy  = vy_ptr;
 
     int64_t base_idx;
+    bool valid = true;
     if constexpr (scatter) {
         base_idx = (int64_t) blockIdx.x * s02;
     } else {
         const int64_t i2  = blockIdx.z % ne2;
         const int64_t i3  = blockIdx.z / ne2;
         const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
+        valid = i01 >= 0;
         base_idx = i3 * s03 + i2 * s02 + i01 * s01;
     }
 
     float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (i0 < ne00) {
+    if (valid && i0 < ne00) {
         const src_t * xp = x + base_idx + i0;
         if constexpr (std::is_same_v<src_t, float>) {
             if ((((uintptr_t) xp) & 15u) == 0u) {
@@ -773,6 +776,12 @@ static __global__ void quantize_mmq_mxfp8(
         }
     }
 
+    if constexpr (scaled) {
+        const int64_t channel = input_scale_ne == 1 ? 0 : ids_expert[blockIdx.x];
+        const float scale = input_scale[channel];
+        const float inv = scale > 0.0f && isfinite(scale) ? 1.0f / scale : 1.0f;
+        xi = make_float4(xi.x*inv, xi.y*inv, xi.z*inv, xi.w*inv);
+    }
     float amax = fmaxf(fabsf(xi.x), fabsf(xi.y));
     amax = fmaxf(amax, fmaxf(fabsf(xi.z), fabsf(xi.w)));
     amax = warp_reduce_max<QK_MXFP8_E4M3 / 4>(amax);
@@ -825,7 +834,7 @@ static __global__ void quantize_mmq_mxfp8(
 
     ggml_cuda_pdl_lc();
 #else
-    GGML_UNUSED_VARS(x_ptr, ids_ptr, vy_ptr, ne00, s01, s02, s03, ne0, ne1, ne2, n_expert_used);
+    GGML_UNUSED_VARS(x_ptr, ids_ptr, vy_ptr, ne00, s01, s02, s03, ne0, ne1, ne2, n_expert_used, input_scale, input_scale_ne, ids_expert);
     NO_DEVICE_CODE;
 #endif // BLACKWELL_MMA_AVAILABLE
 }
@@ -1756,7 +1765,9 @@ void quantize_mmq_mxfp6_e2m3_cuda(
 void quantize_mmq_mxfp8_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids, void * vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream,
+        const float * input_scale, const int64_t input_scale_ne, const int32_t * ids_expert) {
+    GGML_ASSERT(input_scale_ne <= 1 || ids_expert);
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
     if (ne0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0) {
@@ -1769,8 +1780,9 @@ void quantize_mmq_mxfp8_cuda(
     const ggml_cuda_kernel_launch_params launch_params(num_blocks, block_size, 0, stream);
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
         using src_t = std::remove_cv_t<std::remove_pointer_t<decltype(x_t)>>;
-        ggml_cuda_kernel_launch(quantize_mmq_mxfp8<src_t, false>, launch_params,
-            x_t, ids, vy, ne00, s01, s02, s03, ne0, (int) ne1, (int) ne2, /*n_expert_used=*/0);
+        const auto kernel = input_scale ? quantize_mmq_mxfp8<src_t, false, true> : quantize_mmq_mxfp8<src_t, false, false>;
+        ggml_cuda_kernel_launch(kernel, launch_params, x_t, ids, vy, ne00, s01, s02, s03, ne0,
+            (int) ne1, (int) ne2, /*n_expert_used=*/0, input_scale, input_scale_ne, ids_expert);
     });
 }
 
@@ -1792,6 +1804,6 @@ void quantize_scatter_mmq_mxfp8_cuda(
         using src_t = std::remove_cv_t<std::remove_pointer_t<decltype(x_t)>>;
         ggml_cuda_kernel_launch(quantize_mmq_mxfp8<src_t, true>, launch_params,
             x_t, ids_src1_inv, vy, ne00, /*s01=*/0, stride_token, /*s03=*/0, ne0,
-            (int) nrows_dst, /*ne2=*/1, n_expert_used);
+            (int) nrows_dst, /*ne2=*/1, n_expert_used, (const float *) nullptr, int64_t(0), (const int32_t *) nullptr);
     });
 }

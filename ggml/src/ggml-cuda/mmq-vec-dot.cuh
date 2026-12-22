@@ -997,39 +997,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_mxfp8_mma(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
-
-    typedef tile<16, 8, int>   tile_A;
+// Both microscaled weight formats consume the same two activation terms.
+template <ggml_type type, int J, int ntx, int nfrags>
+static __device__ __forceinline__ void ggml_cuda_mmq_dot_fp8_terms(
+        const tile<16, 8, int> (&A)[ntx][nfrags], const uint32_t (&scaleA)[ntx][nfrags],
+        const int * __restrict__ y, float * __restrict__ sum) {
     typedef tile<8,  8, int>   tile_B;
     typedef tile<16, 8, float> tile_C;
-
-    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
-    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
-    constexpr int ntx           = rows_per_warp / tile_C::I;
-    constexpr int nfrags        = MMQ_TILE_NE_K / tile_A::J;
-
-    y += (threadIdx.y % ntx) * (tile_C::J * MMQ_TILE_Y_K);
-
-    const int *      x_qs = x;
-    const uint32_t * x_sc = (const uint32_t *) (x_qs + 2 * MMQ_TILE_NE_K);
-
-    const int tidx_A = threadIdx.x / 4 + (threadIdx.x % 2) * 8;
     const int tidx_B = threadIdx.x / 4;
-    const int i0     = (threadIdx.y / ntx) * rows_per_warp;
-
-    tile_A   A[ntx][nfrags];
-    uint32_t scaleA[ntx][nfrags];
-
-#pragma unroll
-    for (int n = 0; n < ntx; ++n) {
-#pragma unroll
-        for (int frag = 0; frag < nfrags; ++frag) {
-            const int k0 = k00 + frag * tile_A::J;
-            load_ldmatrix(A[n][frag], x_qs + (i0 + n * tile_A::I) * sram_stride + k0, sram_stride);
-            scaleA[n][frag] = x_sc[(i0 + n * tile_A::I + tidx_A) * sram_stride + k0 / tile_A::J];
-        }
-    }
+    y += (threadIdx.y % ntx) * (tile_C::J * MMQ_TILE_Y_K);
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
@@ -1048,12 +1024,123 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
                 for (int n = 0; n < ntx; ++n) {
                     tile_C & C = *reinterpret_cast<tile_C *>(sum + (j0 / tile_C::J + n) * tile_C::ne);
-                    mma_block_scaled_mxfp8(C, A[n][frag], B, scaleA[n][frag], scaleB);
+                    if constexpr (type == GGML_TYPE_MXFP6_E2M3) {
+                        mma_block_scaled_mxfp6_e2m3_fp8_e4m3(C, A[n][frag], B, scaleA[n][frag], scaleB);
+                    } else {
+                        mma_block_scaled_mxfp8(C, A[n][frag], B, scaleA[n][frag], scaleB);
+                    }
                 }
             }
         }
     }
 }
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_mxfp8_mma(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+
+    typedef tile<16, 8, int>   tile_A;
+    typedef tile<16, 8, float> tile_C;
+
+    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
+    constexpr int ntx           = rows_per_warp / tile_C::I;
+    constexpr int nfrags        = MMQ_TILE_NE_K / tile_A::J;
+
+    const int *      x_qs = x;
+    const uint32_t * x_sc = (const uint32_t *) (x_qs + 2 * MMQ_TILE_NE_K);
+
+    const int tidx_A = threadIdx.x / 4 + (threadIdx.x % 2) * 8;
+    const int i0     = (threadIdx.y / ntx) * rows_per_warp;
+
+    tile_A   A[ntx][nfrags];
+    uint32_t scaleA[ntx][nfrags];
+
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int frag = 0; frag < nfrags; ++frag) {
+            const int k0 = k00 + frag * tile_A::J;
+            load_ldmatrix(A[n][frag], x_qs + (i0 + n * tile_A::I) * sram_stride + k0, sram_stride);
+            scaleA[n][frag] = x_sc[(i0 + n * tile_A::I + tidx_A) * sram_stride + k0 / tile_A::J];
+        }
+    }
+
+    ggml_cuda_mmq_dot_fp8_terms<type, J>(A, scaleA, y, sum);
+}
+
+#ifdef BLACKWELL_MMA_AVAILABLE
+// Type 50 already stores 16x32 MMA fragments. Do not expand them to a second shared tile.
+template <int J, bool fallback, bool has_fusion>
+static __device__ __forceinline__ void ggml_cuda_mmq_accumulate_mxfp6(
+        const char * x, const char * gate, const int offset, const int stride, const int i_max,
+        const int * y, const int ncols, const int k_begin, const int k_end, int * stages, float * sum) {
+    constexpr ggml_type type = GGML_TYPE_MXFP6_E2M3;
+    constexpr int ntx = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8) / 16;
+    constexpr int threads = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
+    constexpr int nfrag = QK8_1_MMQ / QK_MXFP6_E2M3;
+    constexpr int words = J*MMQ_TILE_Y_K;
+    static_assert(nfrag == 4 && MMQ_ITER_K == 2*QK8_1_MMQ);
+    const int tid = threadIdx.y*32 + threadIdx.x;
+    const int lane = threadIdx.x;
+    const auto * up = reinterpret_cast<const tile_mxfp6_frag *>(x + MXFP6_HEADER_OFFSET);
+    const auto * other = has_fusion ? reinterpret_cast<const tile_mxfp6_frag *>(gate + MXFP6_HEADER_OFFSET) : up;
+    const auto prefetch = [&](int k, int stage) {
+        const int * src = y + (int64_t)(k/nfrag)*2*ncols*MMQ_TILE_Y_K;
+        const unsigned dst = ggml_cuda_cvta_generic_to_shared(stages + 2*stage*words);
+#pragma unroll
+        for (int l = 0; l < words/4; l += threads) {
+            const int j = tid + l;
+            if (j < words/4) {
+                cp_async_cg_16<0>(dst + 16*j, src + 4*j);
+                cp_async_cg_16<0>(dst + 16*j + 4*words, src + ncols*MMQ_TILE_Y_K + 4*j);
+            }
+        }
+        cp_async_commit_group();
+    };
+    if (k_begin >= k_end) {
+        return;
+    }
+    prefetch(k_begin, 0);
+    int stage = 0;
+    for (int k = k_begin; k < k_end; k += nfrag, stage ^= 1) {
+        const bool more = k + nfrag < k_end;
+        if (more) {
+            prefetch(k + nfrag, stage ^ 1);
+        }
+        tile<16, 8, int> A[ntx][nfrag];
+        uint32_t scaleA[ntx][nfrag];
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            const int group = (threadIdx.y / ntx)*ntx + n;
+            const int row = (lane >> 2) + (has_fusion && (group & 1) ? 8 : 0);
+            const int hi = has_fusion ? row : row + 8;
+            const int pack = lane & 3;
+#pragma unroll
+            for (int f = 0; f < nfrag; ++f) {
+                const int idx = offset + (has_fusion ? group/2 : group)*stride + k + f;
+                if ((fallback && group*16 > i_max) || k + f >= k_end) {
+                    A[n][f] = {};
+                    scaleA[n][f] = 127;
+                    continue;
+                }
+                A[n][f].x[0] = ggml_cuda_mxfp6_e2m3_frag_codes_to_lanes(up[idx], row, pack);
+                A[n][f].x[1] = ggml_cuda_mxfp6_e2m3_frag_codes_to_lanes(other[idx], hi, pack);
+                A[n][f].x[2] = ggml_cuda_mxfp6_e2m3_frag_codes_to_lanes(up[idx], row, pack + 4);
+                A[n][f].x[3] = ggml_cuda_mxfp6_e2m3_frag_codes_to_lanes(other[idx], hi, pack + 4);
+                scaleA[n][f] = has_fusion ? (pack == 1 ? other[idx] : up[idx]).scale[(lane & ~3) + (row >> 3)] : up[idx].scale[lane];
+            }
+        }
+        if (more) {
+            cp_async_wait_group<1>();
+        } else {
+            cp_async_wait_group<0>();
+        }
+        __syncthreads();
+        ggml_cuda_mmq_dot_fp8_terms<type, J>(A, scaleA, stages + 2*stage*words, sum);
+        __syncthreads();
+    }
+}
+#endif
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
 static __device__ __forceinline__ void ggml_cuda_mmq_load_mxfp6_e2m3_tileB(

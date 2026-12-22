@@ -127,6 +127,8 @@ for type_k in TYPES_KV_MMA:
 for type in TYPES_MMQ:
     with open(f"mmq-instance-{get_short_name(type)}.cu", "w") as f:
         f.write(SOURCE_MMQ.format(type=type))
+        if type == "GGML_TYPE_MXFP6_E2M3":
+            f.write("\ntemplate void mul_mat_q_case<GGML_TYPE_MXFP6_E2M3, GGML_PREC_UNDEFINED>(ggml_backend_cuda_context &, const mmq_args &, cudaStream_t);\n")
         if type in TYPES_MMQ_W4A4:
             f.write(SOURCE_MMQ_W4A4.format(type=type))
 

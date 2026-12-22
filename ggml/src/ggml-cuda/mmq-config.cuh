@@ -330,11 +330,16 @@ struct mmq_args {
     bool y_scale_per_expert = false;
 };
 
-static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
-    const int nterms = config.type == GGML_TYPE_MXFP8_E4M3 ? 2 : 1;
+static constexpr __host__ __device__ bool mmq_uses_mxfp8_activations(ggml_type type, ggml_prec prec_src1) {
+    return type == GGML_TYPE_MXFP8_E4M3 || (type == GGML_TYPE_MXFP6_E2M3 && prec_src1 == GGML_PREC_Q8);
+}
+
+static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc, ggml_prec prec_src1) {
+    const int nterms = mmq_uses_mxfp8_activations(config.type, prec_src1) ? 2 : 1;
     const size_t nbs_ids = config.J*sizeof(int);
     if (config.type == GGML_TYPE_MXFP6_E2M3) {
-        return nbs_ids; // Both scaled fragments load directly into registers.
+        // Two K128 stages, each with a high and low term. Weight fragments stay in registers.
+        return nterms == 2 ? nbs_ids + 2*nterms*config.J*sizeof(block_mxfp8_mmq) : nbs_ids;
     }
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y = nterms * config.J * (sizeof(block_q8_1_mmq));
@@ -378,6 +383,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_IQ4_XS);
 // -----------------------------------------
 extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE(GGML_TYPE_MXFP6_E2M3);
+extern template void mul_mat_q_case<GGML_TYPE_MXFP6_E2M3, GGML_PREC_UNDEFINED>(ggml_backend_cuda_context &, const mmq_args &, cudaStream_t);
 extern DECL_MMQ_CASE(GGML_TYPE_MXFP8_E4M3);
 extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);

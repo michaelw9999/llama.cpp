@@ -87,7 +87,11 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_MXFP6_E2M3:
-            mul_mat_q_case<GGML_TYPE_MXFP6_E2M3, GGML_PREC_Q8>(ctx, args, stream);
+            if (prec_src1 == GGML_PREC_Q8) {
+                mul_mat_q_case<GGML_TYPE_MXFP6_E2M3, GGML_PREC_Q8>(ctx, args, stream);
+            } else {
+                mul_mat_q_case<GGML_TYPE_MXFP6_E2M3, GGML_PREC_UNDEFINED>(ctx, args, stream);
+            }
             break;
         case GGML_TYPE_MXFP8_E4M3:
             mul_mat_q_case<GGML_TYPE_MXFP8_E4M3, GGML_PREC_Q8>(ctx, args, stream);
@@ -137,11 +141,14 @@ bool ggml_cuda_mmq_prec_src1_supported(const ggml_prec prec_requested) {
     return prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4;
 }
 
-// src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
-// default to the native W4A4 instructions on Blackwell.
+// MXFP6 uses its native activation format by default. Explicit Q8 selects the two-term MXFP8 path.
 ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec_requested, const int cc) {
     GGML_ASSERT(ggml_cuda_mmq_prec_src1_supported(prec_requested));
     const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
+
+    if (type == GGML_TYPE_MXFP6_E2M3) {
+        return prec == GGML_PREC_Q8 ? GGML_PREC_Q8 : GGML_PREC_UNDEFINED;
+    }
 
     // Q4 only for the FP4 types on Blackwell
     const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
@@ -164,7 +171,7 @@ static int ggml_cuda_mmq_get_J_best(
             continue;
         }
 
-        if (mmq_get_nbytes_shared(config, cc) > smpbo) {
+        if (mmq_get_nbytes_shared(config, cc, prec_src1) > smpbo) {
             continue;
         }
 
@@ -276,11 +283,12 @@ void ggml_cuda_mul_mat_q(
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
-    const bool use_native_fp8 = src0->type == GGML_TYPE_MXFP8_E4M3;
+    const bool use_native_fp8 = mmq_uses_mxfp8_activations(src0->type, prec_src1);
+    const bool use_fp6_act = use_native_fp6 && !use_native_fp8;
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) :
-                                      use_native_fp6 ? sizeof(block_mxfp6_e2m3_mmq) :
+                                      use_fp6_act ? sizeof(block_mxfp6_e2m3_mmq) :
                                       use_native_fp8 ? 2*sizeof(block_mxfp8_mmq) : sizeof(block_q8_1_mmq);
-    const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ : use_native_fp6 ? QK_MXFP6_E2M3 : QK8_1_MMQ;
+    const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ : use_fp6_act ? QK_MXFP6_E2M3 : QK8_1_MMQ;
 
     int J_best        = 0;
     int nthreads_best = 0;
@@ -328,13 +336,13 @@ void ggml_cuda_mul_mat_q(
                 static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
                 quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
-            } else if (use_native_fp6) {
+            } else if (use_fp6_act) {
                 quantize_mmq_mxfp6_e2m3_cuda(src1->data, src1->type, nullptr, nullptr, src1_q8_1.get(), src0->type,
                                              ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, input_scale, input_scale_ne, stream);
             } else if (use_native_fp8) {
                 static_assert(sizeof(block_mxfp8_mmq) == 4 * sizeof(block_q8_1));
                 quantize_mmq_mxfp8_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), ne10, s11, s12, s13,
-                                        ne10_padded, ne11, ne12, ne13, stream);
+                                        ne10_padded, ne11, ne12, ne13, stream, input_scale, input_scale_ne, nullptr);
             } else {
                 quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
                                        ne11, ne12, ne13, stream);
@@ -415,7 +423,7 @@ void ggml_cuda_mul_mat_q(
                 quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                         ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
-        } else if (use_native_fp6) {
+        } else if (use_fp6_act) {
             quantize_mmq_mxfp6_e2m3_cuda(src1->data, src1->type, ids_src1.get(), ids_expert.ptr, src1_q8_1.get(), src0->type,
                                          ne10, s11, s12, s13, ne10_padded, ne11_flat, ne12_flat, ne13_flat, input_scale, input_scale_ne, stream);
         } else if (use_native_fp8) {
@@ -424,7 +432,7 @@ void ggml_cuda_mul_mat_q(
                                                 /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
             } else {
                 quantize_mmq_mxfp8_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), ne10, s11, s12, s13,
-                                        ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+                                        ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream, input_scale, input_scale_ne, ids_expert.ptr);
             }
         } else if (dedup_bcast) {
             quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,

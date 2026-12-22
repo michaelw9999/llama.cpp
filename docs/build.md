@@ -317,10 +317,12 @@ Legal values: `auto`, `f16`, `fp16`, `bf16`, `f32`, `fp32`.
 
 #### GGML_CUDA_MMQ_PREC
 
-Override the activation precision that the model requests for NVFP4 and MXFP4 matrix multiplications.
+Override the activation precision that the model requests for NVFP4, MXFP4 and MXFP6_E2M3 matrix multiplications.
 Currently supported values: `auto`, `q8`, `q4`.
 
 NVFP4 and MXFP4 layers marked as W4A16 request 8-bit activations, so on Blackwell those layers run through the W4A8 path instead of the native W4A4 path. Set `q4` to keep the native W4A4 path for faster prompt processing at the cost of accuracy, or `q8` to use the W4A8 path for every layer, `auto` uses per-tensor prec metadata (this is the same behavior as when the environment variable is not set).
+
+For MXFP6_E2M3 on Blackwell, `auto` keeps native W6A6 prefill unless the graph requests Q8. Set `GGML_CUDA_MMQ_PREC=q8` to use mixed E2M3 by E4M3 MMA with two independently scaled MXFP8 activation terms. This reduces activation error at the cost of extra computation and twice the quantized activation workspace. `q4` does not convert MXFP6 weights or activations to FP4; it leaves MXFP6 on W6A6. The setting does not change MXFP6 vector decode or the checkpoint layout. The override also affects FP4 layers in mixed models.
 
 For dense NVFP4 layers with batches of up to 24 tokens on Blackwell GPUs with compute capability 12.x (RTX 50xx, RTX PRO Blackwell, DGX Spark), the few-row MMQ path uses W4A8 at every batch size, so that the precision of a decode batch does not depend on how many sequences or draft tokens it holds. With `q4` it uses W4A4 from 6 tokens (DGX Spark: 8 tokens). MoE experts and the dense layers that the few-row MMQ path does not support keep MMVQ (W4A8) up to 8 tokens and MMQ above.
 

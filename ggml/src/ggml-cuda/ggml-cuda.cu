@@ -4320,6 +4320,9 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
         if (has_fp4) {
             features.push_back({ "BLACKWELL_NATIVE_FP4", "1"});
             features.push_back({ "BLACKWELL_NATIVE_MXFP6", "1"});
+            if (ggml_cuda_mmq_get_prec_src1(GGML_TYPE_MXFP6_E2M3, GGML_PREC_UNDEFINED, GGML_CUDA_CC_BLACKWELL) == GGML_PREC_Q8) {
+                features.push_back({ "MXFP6_TWO_TERM", "1" });
+            }
         }
     }
 

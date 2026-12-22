@@ -120,7 +120,10 @@ void quantize_mmq_mxfp8_cuda(const void *    x,
                                int64_t         ne1,
                                int64_t         ne2,
                                int64_t         ne3,
-                               cudaStream_t    stream);
+                               cudaStream_t    stream,
+                               const float *   input_scale,
+                               int64_t         input_scale_ne,
+                               const int32_t * ids_expert);
 
 // quantize each token once and scatter the block to its compact rows (via the inverse map)
 void quantize_scatter_mmq_fp4_cuda(const void *    x,

@@ -191,7 +191,7 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_ti
     }
 }
 
-// MXFP8 needs the number of valid 32-value blocks in the final K tile.
+// Microscaled loaders need the number of valid K32 groups in the final tile.
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static constexpr __device__ auto ggml_cuda_mmq_get_load_tiles() {
     if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
@@ -263,8 +263,23 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     if constexpr (type == GGML_TYPE_MXFP6_E2M3) {
 #ifdef BLACKWELL_MMA_AVAILABLE
-        ggml_cuda_mmq_accumulate_mxfp6_e2m3<J, fallback, has_fusion>(x, x_gate, offset_x, y, stride_row_x, ncols_y, tile_x_i_max,
-                                                      kb0_start, kb0_stop, y_scale, sum);
+        if constexpr (prec_src1 == GGML_PREC_Q8) {
+            extern __shared__ int data_mul_mat_q[];
+            ggml_cuda_mmq_accumulate_mxfp6<J, fallback, has_fusion>(x, x_gate, offset_x, stride_row_x, tile_x_i_max,
+                                                                   y, ncols_y, kb0_start, kb0_stop, data_mul_mat_q + J, sum);
+            // Undo activation normalization once, and retain the two independent tensor scales.
+            const auto positive_scale = [](float v) { return v > 0.0f && isfinite(v) ? v : 1.0f; };
+            const float act = positive_scale(*y_scale);
+            const float up = positive_scale(reinterpret_cast<const tensor_mxfp6 *>(x)->weight_scale);
+            const float gate = has_fusion ? positive_scale(reinterpret_cast<const tensor_mxfp6 *>(x_gate)->weight_scale) : up;
+#pragma unroll
+            for (int l = 0; l < int(sizeof(sum)/sizeof(sum[0])); ++l) {
+                sum[l] = (sum[l] * (has_fusion && (l & 2) ? gate : up)) * act;
+            }
+        } else {
+            ggml_cuda_mmq_accumulate_mxfp6_e2m3<J, fallback, has_fusion>(x, x_gate, offset_x, y, stride_row_x, ncols_y,
+                                                                        tile_x_i_max, kb0_start, kb0_stop, y_scale, sum);
+        }
 #else
         NO_DEVICE_CODE;
         return;
@@ -274,7 +289,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         constexpr auto vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
 
         extern __shared__ int data_mul_mat_q[];
-        constexpr int nterms = type == GGML_TYPE_MXFP8_E4M3 ? 2 : 1;
+        constexpr int nterms = mmq_uses_mxfp8_activations(type, prec_src1) ? 2 : 1;
         int * tile_y = data_mul_mat_q + J;
         int * tile_x = tile_y + GGML_PAD(nterms*J*MMQ_TILE_Y_K, nwarps*warp_size);
 
@@ -293,13 +308,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
         for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-            if constexpr (type != GGML_TYPE_MXFP8_E4M3) {
+            if constexpr (nterms == 1) {
                 load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
             }
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) + half) * nterms * sz;
-                if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
+                if constexpr (nterms == 2) {
                     // Both residual terms are 16-byte aligned. Stage them directly
                     // in SRAM while the warp unpacks the eight weight scales.
                     constexpr int n4 = J * MMQ_TILE_Y_K / 4;
@@ -429,7 +444,8 @@ static __global__ void mul_mat_q(
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
 
     constexpr int x_rows_per_block = type == GGML_TYPE_MXFP6_E2M3 ? MXFP6_TILE_ROWS : 1;
-    constexpr int y_block_ints = (type == GGML_TYPE_MXFP6_E2M3 ? sizeof(block_mxfp6_e2m3_mmq) : sizeof(block_q8_1_mmq)) / sizeof(int);
+    constexpr int y_block_ints = (type == GGML_TYPE_MXFP6_E2M3 && prec_src1 != GGML_PREC_Q8 ?
+            sizeof(block_mxfp6_e2m3_mmq) : sizeof(block_q8_1_mmq)) / sizeof(int);
     const uint32_t nti = (nrows_x + I - 1) / I; // Number of tiles in I direction
 
     // Initialize the ids for writing back data with just the index.
@@ -842,7 +858,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
     GGML_ASSERT(config.nthreads % warp_size == 0);
     const int nwarps = config.nthreads / warp_size;
-    const int nbytes_shared = mmq_get_nbytes_shared(config, cc);
+    const int nbytes_shared = mmq_get_nbytes_shared(config, cc, prec_src1);
 
     const dim3 block_dims(warp_size, nwarps, 1);
 

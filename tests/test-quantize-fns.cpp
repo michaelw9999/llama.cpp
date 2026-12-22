@@ -323,6 +323,19 @@ static int test_mxfp6_e2m3_tiles() {
             decoded[32] != 7.5f || decoded[64] != 0.75f) {
         return 1;
     }
+    // A large activation at a zero weight must not round away the smaller contribution.
+    const auto * cpu = ggml_get_type_traits_cpu(type);
+    if (cpu->vec_dot_type != GGML_TYPE_F32) {
+        return 1;
+    }
+    float y[96] = {};
+    y[1] = 1.0f / 4096;
+    y[30] = 1.0f;
+    float dot;
+    cpu->vec_dot(96, &dot, 0, raw, 0, y, 0, 1);
+    if (dot != 0.25f / 4096) {
+        return 1;
+    }
     for (float invalid : { INFINITY, -INFINITY, NAN }) {
         src[63] = invalid;
         traits->from_float_ref(src, raw, 96);
