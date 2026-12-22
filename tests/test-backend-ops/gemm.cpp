@@ -1302,6 +1302,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_BF16, 17, n, k, {1, 1}, {1, 1}));
         }
     }
+    // Aligned K256 packets across many iterations, a partial column tile and an odd K32 tail.
+    for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, type_b, 128, 128, 14336, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, type_b, 257, 127,  4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, type_b, 128, 128,  4128, {1, 1}, {1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 257, 65, 640, {2, 1}, {2, 1}));
 
 
@@ -2264,6 +2270,13 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 1024, 2048, 1024));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 4096, 2048, 4096));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 8192, 2048, 8192));
+
+    // Two-term MXFP8 prefill: different tile widths, a partial K tile and an expansion projection.
+    for (int n : {64, 128, 256}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 4096, n, 4096, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 4096, 128, 4128, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 14336, 512, 4096, {1, 1}, {1, 1}));
 
     for (int bs : {1, 2, 3, 4, 5, 8, 512}) {
         for (ggml_type type_a : all_types) {

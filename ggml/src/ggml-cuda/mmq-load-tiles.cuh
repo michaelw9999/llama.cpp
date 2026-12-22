@@ -1609,7 +1609,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp8(
-        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride, const int nb) {
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride, const int nb, const bool interior) {
     constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -1627,6 +1627,55 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     const int tx          = threadIdx.x % threads_per_row;
     const int row_in_warp = threadIdx.x / threads_per_row;
     const int row0        = threadIdx.y * rows_per_warp + row_in_warp;
+
+#ifdef BLACKWELL_MMA_AVAILABLE
+    // Eight K32 blocks occupy exactly 33 aligned uint2 words. The two adjacent
+    // loads cover every payload, including lane 31, without reading a ninth block.
+    if (nb == 8 && ((uintptr_t(x) | uintptr_t(x_gate) | uintptr_t(kbx0) | uintptr_t(stride)) & 7) == 0) {
+        const int b = tx >> 2;
+        const int shift = (b + 1 - (b >= 3 ? 4 : 0)) * 8;
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += row_step) {
+            const int row = i0 + row0;
+            const auto * bx = ggml_cuda_mmq_x_row<block_mxfp8_e4m3, has_fusion>(
+                x, x_gate, kbx0, fallback ? min(row, i_max) : row, stride);
+            const uint2 * raw = reinterpret_cast<const uint2 *>(bx);
+            const uint2 a = raw[tx];
+            const uint2 c = raw[tx + 1];
+            const uint32_t lo = b >= 3 ? a.y : a.x;
+            const uint32_t mi = b >= 3 ? c.x : a.y;
+            const uint32_t hi = b >= 3 ? c.y : c.x;
+            const uint2 q = make_uint2(__funnelshift_rc(lo, mi, shift), __funnelshift_rc(mi, hi, shift));
+            reinterpret_cast<uint2 *>(x_qs + row*sram_stride)[tx] = q;
+            if ((tx & 3) == 0) {
+                x_sc[row*sram_stride + b] = ((b >= 4 ? a.y : a.x) >> (8*(b & 3))) & 0xff;
+            }
+        }
+        return;
+    }
+    // Odd row pitches shift the 33-byte blocks on every row. Only use the
+    // enclosing aligned words if this packet has valid neighbors on both sides.
+    if (interior) {
+        const int b = tx >> 2;
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += row_step) {
+            const int row = i0 + row0;
+            const auto * bx = ggml_cuda_mmq_x_row<block_mxfp8_e4m3, has_fusion>(
+                x, x_gate, kbx0, fallback ? min(row, i_max) : row, stride);
+            const uintptr_t addr = uintptr_t(bx) + tx*8 + b + 1;
+            const auto * raw = reinterpret_cast<const uint32_t *>(addr & ~uintptr_t(3));
+            const unsigned shift = (addr & 3) * 8;
+            const uint2 q = make_uint2(__funnelshift_r(raw[0], raw[1], shift), __funnelshift_r(raw[1], raw[2], shift));
+            reinterpret_cast<uint2 *>(x_qs + row*sram_stride)[tx] = q;
+            if ((tx & 3) == 0) {
+                x_sc[row*sram_stride + b] = bx[b].e;
+            }
+        }
+        return;
+    }
+#else
+    GGML_UNUSED(interior);
+#endif
 
     const block_mxfp8_e4m3 * bxi = (!fallback && !has_fusion)
         ? ggml_cuda_mmq_x_row<block_mxfp8_e4m3, false>(x, x_gate, kbx0, row0, stride)

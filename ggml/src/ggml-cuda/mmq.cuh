@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 
 #include "convert.cuh"
+#include "cp-async.cuh"
 #include "mmq-config.cuh"
 #include "unary.cuh"
 
@@ -292,34 +293,36 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
         for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-            if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
-                load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x, min(blocks_per_iter, kb0_stop - kb0));
-            } else {
+            if constexpr (type != GGML_TYPE_MXFP8_E4M3) {
                 load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
             }
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
+                const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) + half) * nterms * sz;
+                if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
+                    // Both residual terms are 16-byte aligned. Stage them directly
+                    // in SRAM while the warp unpacks the eight weight scales.
+                    constexpr int n4 = J * MMQ_TILE_Y_K / 4;
+                    const unsigned int dst = ggml_cuda_cvta_generic_to_shared(tile_y);
 #pragma unroll
-                for (int term = 0; term < nterms; ++term) {
-                    const int * by0 = y + ncols_y * (((kb0 * qk / ne_block) + half) * nterms + term) * sz;
-                    if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
-                        constexpr int n4 = J * MMQ_TILE_Y_K / 4;
-                        int4 * tile_y4 = (int4 *) (tile_y + term * J * MMQ_TILE_Y_K);
-                        const int4 * by4 = (const int4 *) by0;
-#pragma unroll
-                        for (int l0 = 0; l0 < n4; l0 += nwarps * warp_size) {
-                            const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-                            if (l < n4) {
-                                tile_y4[l] = by4[l];
-                            }
+                    for (int l0 = 0; l0 < n4; l0 += nwarps * warp_size) {
+                        const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                        if (l < n4) {
+                            cp_async_cg_16<0>(dst + 16*l, by0 + 4*l);
+                            cp_async_cg_16<0>(dst + 16*(n4 + l), by0 + ncols_y*sz + 4*l);
                         }
-                    } else {
+                    }
+                    cp_async_commit_group();
+                    if (half == 0) {
+                        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x, min(blocks_per_iter, kb0_stop - kb0),
+                                   kb0 > 0 && kb0 + blocks_per_iter < kb0_stop);
+                    }
+                    cp_async_wait_group<0>();
+                } else {
 #pragma unroll
-                        for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                            const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                            tile_y[l] = by0[l];
-                        }
+                    for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                        const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                        tile_y[l] = by0[l];
                     }
                 }
                 __syncthreads();
