@@ -227,6 +227,31 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
     return d * sumi;
 }
 
+#define VDR_MXFP8_Q8_1_MMVQ 4
+
+static __device__ __forceinline__ float vec_dot_mxfp8_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_mxfp8_e4m3 * bq8x = (const block_mxfp8_e4m3 *) vbq + kbx;
+    float sumf = 0.0f;
+#pragma unroll
+    for (int l = 0; l < VDR_MXFP8_Q8_1_MMVQ; ++l) {
+        const uint32_t x4 = get_int_b1(bq8x->qs, iqs + l);
+        const uint32_t y4 = get_int_b4(bq8_1->qs, iqs + l);
+        const float2 x01 = ggml_cuda_e4m3x2_to_fp32x2(x4);
+        const float2 x23 = ggml_cuda_e4m3x2_to_fp32x2(x4 >> 16);
+        sumf += x01.x * float(int8_t(y4      ));
+        sumf += x01.y * float(int8_t(y4 >>  8));
+        sumf += x23.x * float(int8_t(y4 >> 16));
+        sumf += x23.y * float(int8_t(y4 >> 24));
+    }
+
+    const uint8_t e = bq8x->e;
+    const float dy = __low2float(bq8_1->ds) * (e == 0 ? 0.5f : 1.0f);
+    const float de = ggml_cuda_e8m0_to_fp32(e == 0 ? 1 : e);
+    return (sumf * dy) * de;
+}
+
 #define VDR_NVFP4_Q8_1_MMVQ 4
 
 static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
