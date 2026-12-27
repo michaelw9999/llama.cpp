@@ -602,7 +602,12 @@ struct test_mul_mat_id : public test_case {
             ggml_set_name(s, "s");
         }
 
-        ggml_tensor * out = ggml_mul_mat_id_ext(ctx, as, b, ids, s, nullptr);
+        ggml_tensor * input_scale = nullptr;
+        if (type_a == GGML_TYPE_MXFP6_E2M3 && (scale_gran == 1 || scale_gran == 3)) {
+            input_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_gran == 1 ? n_mats : 1);
+            ggml_set_name(input_scale, "input_scale");
+        }
+        ggml_tensor * out = ggml_mul_mat_id_ext(ctx, as, b, ids, s, input_scale);
         ggml_set_name(out, "out");
 
         return out;
@@ -610,6 +615,9 @@ struct test_mul_mat_id : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_tensors(ctx, n_mats, skip);
+        if (ggml_tensor * input_scale = ggml_get_tensor(ctx, "input_scale")) {
+            init_tensor_uniform(input_scale, 0.25f, 2.0f);
+        }
         if (ggml_tensor * storage = ggml_get_tensor(ctx, "scale_storage")) {
             // A skipped expert must not read the scale row before the view.
             std::vector<float> prefix(storage->ne[0], NAN);
@@ -1260,6 +1268,22 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+    for (int gran : {1, 3}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 8, 3, true, 128, 65, 640, 0, false, gran == 1, gran));
+    }
+    // Full tiles hit the direct FP8 activation path and the multi-column kernels.
+    for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (int n : {1, 2, 65}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, type_b, 128, n, 640, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, type_b, 8, 3, true, 128, n, 640, 0, true, true));
+        }
+    }
+    // Partial 16-row tiles, matrix-vector and matrix-matrix paths, and expert planes.
+    for (int n : {1, 2, 65}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 17, n, 256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 8, 3, false, 17, n, 256));
+    }
+
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 64, 1, 256, {1, 1}, {2, 2}));
     for (int64_t m : {17, 64, 127, 128, 129}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, m, 2, 256, {1, 1}, {1, 1}));

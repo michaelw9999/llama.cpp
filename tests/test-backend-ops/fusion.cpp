@@ -4953,6 +4953,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 2, rows, 256,
             false, 16, 8, false, false, true, false, { 1, 1 }));
     }
+    for (int n : {1, 2, 65}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(
+            GGML_TYPE_MXFP6_E2M3, GGML_GLU_OP_SWIGLU, n, 64, 256, false, 1, 1, false, false, true, false, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_fusion(
+            GGML_TYPE_MXFP6_E2M3, GGML_GLU_OP_SWIGLU, n, 64, 256, true, 8, 3, true, true, true, false, {1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat_fusion(
         GGML_TYPE_MXFP8_E4M3, GGML_GLU_OP_SWIGLU, 1, 64, 256, false, 1, 1, false, false, true, false, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_fusion(
