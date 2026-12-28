@@ -30,10 +30,18 @@ void quantize_mmq_q8_1_cuda(
 static constexpr int MMQ_FEW_NCOLS     = 8; // src1 columns per column group
 static constexpr int MMQ_FEW_Q8_1_INT4 = 4*WARP_SIZE + 4*4; // int4 per 256 values and column group
 
+// MXFP6: four B-fragment vectors per lane, then eight E8M0 bytes per column.
+static constexpr int MMQ_FEW_FP6_INT4 = 4*WARP_SIZE + MMQ_FEW_NCOLS*8/sizeof(int4);
+
+struct mmq_few_mxfp6_scale {
+    const float * data = nullptr;
+    bool per_expert = false;
+};
+
 // nvfp4_order: the value order of block_nvfp4 within 16 values, see quantize_mmq_few_q8_1.
 void quantize_mmq_few_q8_1_cuda(
         const void * x, ggml_type type_src1, void * vy, mmq_q8_1_ds_layout ds_layout, bool nvfp4_order, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
-        int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+        int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream, mmq_few_mxfp6_scale mx);
 
 // src1 of the few-row MMQ for NVFP4 src0 with 4-bit src1 (Blackwell), quantized like quantize_mmq_nvfp4: a float scale per column, E2M1 values with a UE4M3 scale per 16 values.
 // A 64 value block has the block_nvfp4 layout: 8 ints of packed values and an int of 4 scales. The values of int i are k = 8i .. 8i + 7 of the m16n8k64 MMA.
@@ -78,7 +86,7 @@ static inline bool quantize_mmq_few_id_use_hash(const int64_t n_experts, const i
 void quantize_mmq_few_id_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s11, int64_t s12,
         int64_t ne11, int64_t n_experts, int64_t n_expert_used, int64_t n_tokens, int64_t si1, int64_t npairs_max,
-        void * dst, int64_t nrows_dst, int64_t stride_channel_dst, int64_t stride_col_dst, ggml_type type_dst, cudaStream_t stream);
+        void * dst, int64_t nrows_dst, int64_t stride_channel_dst, int64_t stride_col_dst, ggml_type type_dst, cudaStream_t stream, mmq_few_mxfp6_scale mx);
 
 // src1 of the few-row MMQ for RDNA3 WMMA, which multiplies 16 src1 columns and needs the same A and B data in both half-warps.
 // Per channel, 256 values and group of MMQ_FEW_WMMA_NCOLS columns:

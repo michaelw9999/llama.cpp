@@ -1273,6 +1273,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int gran : {1, 3}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 8, 3, true, 128, 65, 640, 0, false, gran == 1, gran));
     }
+    for (int n : {8, 9, 16, 17, 24, 25}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 129, n, 2304, {2, 1}, {2, 2}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_BF16, 8, 3, true, 65, n, 768, 0, true, true, 1));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 4, 2, false, 33, 17, 4096, 3));
+    test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 8, 4, false, 17, 12, 2048));
     // Full tiles hit the direct FP8 activation path and the multi-column kernels.
     for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int n : {1, 2, 65}) {
@@ -2275,6 +2281,11 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 1024, 2048, 1024));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 4096, 2048, 4096));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 8192, 2048, 8192));
+
+    for (int n : {8, 9, 16, 17, 24, 25}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 4096, n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 128, 8, true, 512, n, 2048));
+    }
 
     // Two-term MXFP8 activations: aligned packets, odd K32 tails and both FFN projections.
     for (ggml_type type : {GGML_TYPE_MXFP6_E2M3, GGML_TYPE_MXFP8_E4M3}) {
