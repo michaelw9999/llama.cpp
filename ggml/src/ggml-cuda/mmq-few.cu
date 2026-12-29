@@ -146,10 +146,13 @@ static __device__ __forceinline__ void mmq_few_load_y_fp6(mmq_few_y_fp6 & yf, co
 }
 
 template <int ncg>
-static __device__ __forceinline__ void mmq_few_vec_dot_mxfp6(const tile_mxfp6_frag * x, const mmq_few_y_fp6 (&yf)[ncg], float (&sum)[ncg][4]) {
+static __device__ __forceinline__ void mmq_few_vec_dot_mxfp6(const tile_mxfp6_frag * x, const mmq_few_y_fp6 (&yf)[ncg],
+        const float weight_scale, float (&sum)[ncg][4]) {
 #ifdef BLACKWELL_MMA_AVAILABLE
+    constexpr int nblocks = QK_K/QK_MXFP6_E2M3;
+    tile<16, 8, float> partial[ncg] = {};
 #pragma unroll
-    for (int s = 0; s < QK_K/QK_MXFP6_E2M3; ++s) {
+    for (int s = 0; s < nblocks; ++s) {
 #pragma unroll
         for (int c = 0; c < ncg; ++c) {
             const int4 q = yf[c].qs[s/2];
@@ -157,11 +160,20 @@ static __device__ __forceinline__ void mmq_few_vec_dot_mxfp6(const tile_mxfp6_fr
             B.x[0] = s % 2 == 0 ? q.x : q.z;
             B.x[1] = s % 2 == 0 ? q.y : q.w;
             const uint32_t scale = ((s < 4 ? yf[c].sc.x : yf[c].sc.y) >> (8*(s % 4))) & 0xff;
-            mma_block_scaled_mxfp6_e2m3<false, false>(*(tile<16, 8, float> *) sum[c], x, nullptr, 0, 0, s, 0, B, scale);
+            mma_block_scaled_mxfp6_e2m3<false, false>(partial[c], x, nullptr, 0, 0, s, 0, B, scale);
+
+            // Match regular MMQ: scale each 3/3/2 K32 partial before adding it to the running sum.
+            if ((s + 1) % 3 == 0 || s + 1 == nblocks) {
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    sum[c][l] += weight_scale * partial[c].x[l];
+                    partial[c].x[l] = 0.0f;
+                }
+            }
         }
     }
 #else
-    GGML_UNUSED_VARS(x, yf, sum);
+    GGML_UNUSED_VARS(x, yf, weight_scale, sum);
     NO_DEVICE_CODE;
 #endif
 }
@@ -768,7 +780,8 @@ static __device__ __forceinline__ void mmq_few_write_back(
 #endif // defined(CP_ASYNC_AVAILABLE)
 
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
-// fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
+// fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale.
+// x_scale is optional for NVFP4 and F8_E4M3. For MXFP6 it points to the header weight scale.
 template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
@@ -931,6 +944,11 @@ static __global__ void mul_mat_q_few(
         }
     }
 
+    [[maybe_unused]] float scale_x = 1.0f;
+    if constexpr (fp6) {
+        const float w = *x_scale;
+        scale_x = w > 0.0f && isfinite(w) ? w : 1.0f;
+    }
     float sum[nmt][ncg][4] = {{{0.0f}}};
 
     for (int iter = 0, iu0 = iu_begin; iu0 < nunits; ++iter, iu0 += iu_step) {
@@ -956,7 +974,7 @@ static __global__ void mul_mat_q_few(
                     xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 8)*sram_stride + (off_row[2*m + 1] + off_stage) % 16 + k*unit_size,
                 };
                 if constexpr (fp6) {
-                    mmq_few_vec_dot_mxfp6<ncg>((const tile_mxfp6_frag *) xs, yf[k], sum[m]);
+                    mmq_few_vec_dot_mxfp6<ncg>((const tile_mxfp6_frag *) xs, yf[k], scale_x, sum[m]);
                 } else if constexpr (fp4) {
                     mmq_few_vec_dot_nvfp4_fp4<ncg>(xr, yf[k], sum[m]);
                 } else if constexpr (f16_y) {
@@ -1002,17 +1020,14 @@ static __global__ void mul_mat_q_few(
         }
     }
 
-    [[maybe_unused]] float scale_x = 1.0f;
     if constexpr (fp6) {
-        const float w = *x_scale;
         const float a = *y_scale;
-        const float weight = w > 0.0f && isfinite(w) ? w : 1.0f;
-        const float input  = a > 0.0f && isfinite(a) ? a : 1.0f;
+        const float input = a > 0.0f && isfinite(a) ? a : 1.0f;
 #pragma unroll
         for (int c = 0; c < ncg; ++c) {
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
-                sum[0][c][l] = (sum[0][c][l] * weight) * input;
+                sum[0][c][l] *= input;
             }
         }
     } else if constexpr (type == GGML_TYPE_NVFP4) {
